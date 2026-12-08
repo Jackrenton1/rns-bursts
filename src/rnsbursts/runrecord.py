@@ -33,8 +33,11 @@ def write_run_record(out_dir: Path, cfg: dict, stage: str, extra: dict | None = 
         "packages": _package_versions(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "stage": stage,
-        **(extra or {}),
     }
+    clash = set(extra or {}) & set(rec)
+    if clash:
+        raise ValueError(f"run record: extra keys {sorted(clash)} collide with core keys")
+    rec.update(extra or {})
     path = out_dir / f"run_record_{stage}.json"
     path.write_text(json.dumps(rec, indent=2))
     return path

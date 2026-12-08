@@ -5,9 +5,9 @@ Engines, chosen per analysis by ``run_models``:
 - ``glmmTMB`` (default): ``models.R`` via ``Rscript``; data go out as a temporary CSV and results
   come back as JSON. An R error raises ``RuntimeError`` with R's stderr; there is no silent
   fallback when R is present.
-- ``statsmodels_fallback``: only when ``Rscript`` is not on PATH. Poisson mixed GLM (Laplace /
-  MAP fit of ``PoissonBayesMixedGLM``), which has no offset and no overdispersion term; see
-  ``_FALLBACK_CAVEATS``.
+- ``statsmodels_fallback``: only when ``Rscript`` is not on PATH (a warning is emitted). GEE with
+  NB2 variance, log link, offset log(usable_s), patient clusters, exchangeable working correlation
+  and bias-reduced sandwich SEs. Population-averaged; see ``_FALLBACK_CAVEATS``.
 - ``permutation``: fewer than ``stats.min_patients_mixed`` day/night patients; a sign-flip test on
   per-patient mean night-minus-day differences.
 """
@@ -33,20 +33,20 @@ log = logging.getLogger(__name__)
 
 R_SCRIPT = Path(__file__).with_name("models.R")
 NIGHT_MODELS = ("primary", "duration", "aperiodic")      # BH family: night term of each
-_R_NAMES = {"primary": "primary_nb", "duration": "duration_gamma", "aperiodic": "aperiodic_gaussian"}
-_LOG_LINK = {"primary_nb", "primary_poisson", "duration_gamma", "slot_nb",
-             "primary_poisson_mixed", "duration_lognormal_lmm"}
+_LOG_LINK = {"primary_nb", "primary_nb_pooled", "primary_poisson", "duration_gamma", "slot_nb",
+             "primary_gee_nb", "primary_gee_nb_pooled", "duration_gee_gamma", "slot_gee_nb"}
 _R_COLUMNS = ["subset", "patient", "channel", "location", "epoch", "slot", "night", "usable_s",
               "burst_count", "dur_mean_s", "ap_exponent"]
 _EST_COLUMNS = ["model", "term", "estimate", "se", "ci_low", "ci_high", "z", "p",
                 "rate_ratio", "rr_ci_low", "rr_ci_high"]
 _FALLBACK_CAVEATS = [
-    "PoissonBayesMixedGLM has no offset: log(usable_s) (centred) enters as a covariate",
-    "no overdispersion term: counts are treated as Poisson given the random effects, so SEs and "
-    "p-values are likely too small for overdispersed counts",
-    "SEs are posterior SDs from a Laplace (MAP) approximation, p-values from a normal approximation",
-    "duration uses a Gaussian LMM on log(dur_mean_s) (ratio of geometric means), not a Gamma GLMM",
-    "no Poisson comparison, DHARMa tests, per-location effects or location x night LRT",
+    "GEE estimates are population-averaged (marginal), not conditional on patient; with a log link "
+    "and random intercepts only, the night coefficient coincides with the conditional one, the "
+    "intercept does not",
+    "clusters are patients (exchangeable working correlation); channel nesting is handled only "
+    "through the sandwich variance",
+    "bias-reduced (Mancl-DeRouen) sandwich SEs; still approximate with few patients",
+    "no Poisson comparison or DHARMa tests; the interaction test is a robust Wald test, not an LRT",
 ]
 
 
@@ -92,7 +92,8 @@ def prepare_model_data(features: pd.DataFrame, clips: pd.DataFrame, keep: pd.Ser
 
     ``clips`` is the clip table (``patient, clip_id, timestamp, trigger``) that ``keep`` is aligned
     to; ``epochs`` is ``tag_epochs`` output. Everything is joined on ``clip_id``. Adds ``night``
-    (0/1), ``epoch``, ``design`` and ``slot`` (local clock hour "HH" for slot-design patients, else
+    (0/1), ``epoch``, ``settings_unknown`` (from ``epochs``; only epochs with known settings
+    enter the models), ``design`` and ``slot`` (local clock hour "HH" for slot-design patients, else
     missing). Exclusions are logged and returned in ``df.attrs["excluded"]`` as
     ``{"rows": {reason: n}, "patients": {patient: reason}}``; a patient's reason is the step that
     removed its last rows. Nothing is written.
@@ -141,8 +142,10 @@ def prepare_model_data(features: pd.DataFrame, clips: pd.DataFrame, keep: pd.Ser
         log.warning("patient %s excluded from models: no rows left after %s", p, reason)
 
     out = df[alive].copy()
-    ep = epochs.drop_duplicates("clip_id").set_index("clip_id")["epoch"]
-    out["epoch"] = out["clip_id"].map(ep).astype(object)
+    ep = epochs.drop_duplicates("clip_id").set_index("clip_id")
+    out["epoch"] = out["clip_id"].map(ep["epoch"]).astype(object)
+    su = ep["settings_unknown"] if "settings_unknown" in ep else pd.Series(True, index=ep.index)
+    out["settings_unknown"] = out["clip_id"].map(su).astype("boolean").fillna(True).astype(bool)
     out["night"] = out["night"].astype(bool).astype(int)
     out["design"] = out["patient"].map(design)
     out["location"] = out["location"].fillna("unknown") if "location" in out else "unknown"
@@ -232,32 +235,47 @@ def _run_permutation(dn: pd.DataFrame, n_perm: int, seed: int) -> tuple[pd.DataF
 
 # ------------------------------------------------------------------ mixed-model design
 
+def _known_epoch(d: pd.DataFrame) -> pd.Series:
+    """True where the clip's epoch is a known programming epoch (``settings_unknown`` False).
+    Calendar-month epochs of the no-programming fallback only define the analysis window."""
+    if "settings_unknown" not in d:
+        return pd.Series(False, index=d.index)
+    return ~d["settings_unknown"].astype("boolean").fillna(True).astype(bool)
+
+
 def _design_terms(d: pd.DataFrame) -> dict[str, bool]:
     known = set(d["location"].dropna()) - {"unknown"}
+    k = d[_known_epoch(d)]
     return {"location": len(known) >= 2,
-            "epoch": bool(d.groupby("patient")["epoch"].nunique().max() > 1)}
+            "epoch": bool(len(k) and k.groupby("patient")["epoch"].nunique().max() > 1)}
 
 
 def _epoch_labels(d: pd.DataFrame) -> pd.Series:
-    """Epoch nested in patient: "patient|epoch", except each patient's most populated epoch (ties:
-    first in sort order), which is the shared reference "ref". Epoch coefficients are then
-    within-patient contrasts and do not absorb the patient random intercept."""
-    counts = d.groupby(["patient", "epoch"]).size()
-    ref = counts.groupby(level=0).idxmax()
-    lab = d["patient"].astype(str) + "|" + d["epoch"].astype(str)
-    is_ref = [(p, e) == ref[p] for p, e in zip(d["patient"], d["epoch"])]
-    return lab.mask(pd.Series(is_ref, index=d.index), "ref")
+    """Known programming epochs nested in patient: "patient|epoch", except each patient's most
+    populated known epoch (ties: first in sort order), which is the shared reference "ref". Rows
+    without a known epoch are "ref" too. Epoch coefficients are then within-patient contrasts and
+    do not absorb the patient random intercept."""
+    lab = pd.Series("ref", index=d.index, dtype=object)
+    known = _known_epoch(d)
+    k = d[known]
+    if len(k) == 0:
+        return lab
+    ref = k.groupby(["patient", "epoch"]).size().groupby(level=0).idxmax()
+    pe = k["patient"].astype(str) + "|" + k["epoch"].astype(str)
+    is_ref = pd.Series([(p, e) == ref[p] for p, e in zip(k["patient"], k["epoch"])], index=k.index)
+    lab.loc[k.index] = pe.mask(is_ref, "ref")
+    return lab
 
 
-def _night_fixed(terms: dict[str, bool], patsy: bool = False) -> tuple[str, str | None]:
+def _night_fixed(terms: dict[str, bool], patsy: bool = False) -> tuple[str, str]:
+    """(interaction-or-plain formula, no-interaction formula); identical without location."""
     loc = "C(location, Sum)" if patsy else "location"
-    ep = "C(epoch, Treatment('ref'))" if patsy else "epoch"
+    ep = " + C(epoch, Treatment('ref'))" if patsy else " + epoch"
     fixed = f"night * {loc}" if terms["location"] else "night"
-    reduced = f"night + {loc}" if terms["location"] else None
+    pooled = f"night + {loc}" if terms["location"] else "night"
     if terms["epoch"]:
-        fixed += f" + {ep}"
-        reduced = reduced + f" + {ep}" if reduced else None
-    return fixed, reduced
+        fixed, pooled = fixed + ep, pooled + ep
+    return fixed, pooled
 
 
 def _with_epoch(d: pd.DataFrame, use: bool) -> pd.DataFrame:
@@ -293,7 +311,8 @@ def _run_r(data: pd.DataFrame, specs: list[dict], cfg: dict) -> dict:
             proc = subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=float(st.get("r_timeout_s", 1800)))
         except subprocess.TimeoutExpired as e:
-            raise RuntimeError(f"Rscript timed out after {e.timeout} s; stderr:\n{e.stderr}") from e
+            err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+            raise RuntimeError(f"Rscript timed out after {e.timeout} s; stderr:\n{err}") from e
         if proc.returncode != 0 or not (tmp / "out.json").exists():
             raise RuntimeError(f"Rscript failed (exit {proc.returncode}); stderr:\n{proc.stderr}")
         return json.loads((tmp / "out.json").read_text())
@@ -308,19 +327,27 @@ def _model_diag(m: dict) -> dict:
 
 
 def _r_specs(night: dict | None, slot: dict | None) -> list[dict]:
+    """Model specs for models.R. With an eligible location x night interaction the primary model
+    carries it (per-location effects, LRT against the pooled form) and ``primary_nb_pooled`` is
+    the no-interaction model; secondaries always use the no-interaction form."""
     specs = []
     if night is not None:
-        base = dict(subset="day_night", fixed=night["fixed"])
+        loc = night["terms"]["location"]
+        base = dict(subset="day_night")
+        specs.append(dict(base, name="primary_nb", fixed=night["fixed"], response="burst_count",
+                          family="nbinom2", offset=True, required=True, dharma=True,
+                          per_location=loc, fixed_reduced=night["pooled"] if loc else None))
+        if loc:
+            specs.append(dict(base, name="primary_nb_pooled", fixed=night["pooled"],
+                              response="burst_count", family="nbinom2", offset=True,
+                              required=True, dharma=True))
         specs += [
-            dict(base, name="primary_nb", response="burst_count", family="nbinom2", offset=True,
-                 required=True, dharma=True, per_location=night["terms"]["location"],
-                 fixed_reduced=night["reduced"]),
-            dict(base, name="primary_poisson", response="burst_count", family="poisson",
-                 offset=True, dharma=True),
-            dict(base, name="duration_gamma", response="dur_mean_s", family="gamma_log",
-                 rows="count_pos"),
-            dict(base, name="aperiodic_gaussian", response="ap_exponent", family="gaussian",
-                 rows="ap_finite"),
+            dict(base, name="primary_poisson", fixed=night["fixed"], response="burst_count",
+                 family="poisson", offset=True, dharma=True),
+            dict(base, name="duration_gamma", fixed=night["pooled"], response="dur_mean_s",
+                 family="gamma_log", rows="count_pos"),
+            dict(base, name="aperiodic_gaussian", fixed=night["pooled"], response="ap_exponent",
+                 family="gaussian", rows="ap_finite"),
         ]
     if slot is not None:
         specs.append(dict(name="slot_nb", subset="slot", fixed=slot["fixed"], response="burst_count",
@@ -328,6 +355,10 @@ def _r_specs(night: dict | None, slot: dict | None) -> list[dict]:
     for s in specs:
         s.setdefault("rows", "all")
     return specs
+
+
+_R_ROLES = {"primary": "primary_nb", "primary_pooled": "primary_nb_pooled",
+            "duration": "duration_gamma", "aperiodic": "aperiodic_gaussian", "slot": "slot_nb"}
 
 
 def _fit_r(data: pd.DataFrame, night: dict | None, slot: dict | None, cfg: dict) -> dict:
@@ -339,13 +370,18 @@ def _fit_r(data: pd.DataFrame, night: dict | None, slot: dict | None, cfg: dict)
         diags[name] = _model_diag(m)
         if m.get("error"):
             warnings.warn(f"R model {name} failed: {m['error']}")
+    lrt = diags.get("primary_nb", {}).get("lrt")
     versions = {k: out.get(k) for k in ("r_version", "glmmTMB_version", "DHARMa_version")}
-    return {"frames": frames, "diags": diags, "versions": versions}
+    return {"frames": frames, "diags": diags, "versions": versions, "roles": _R_ROLES,
+            "interaction_test": dict(lrt, method="likelihood-ratio") if lrt else None}
 
 
-# ------------------------------------------------------------------ statsmodels fallback
+# ------------------------------------------------------------------ statsmodels fallback (GEE)
 
 def _sm_fit(name: str, fn) -> tuple[pd.DataFrame, dict]:
+    """Run one fallback fit, capturing warnings; convergence = no ConvergenceWarning."""
+    from statsmodels.tools.sm_exceptions import ConvergenceWarning
+
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         try:
@@ -353,96 +389,157 @@ def _sm_fit(name: str, fn) -> tuple[pd.DataFrame, dict]:
         except Exception as e:                                    # noqa: BLE001 - reported
             frame, diag = _terms_frame(name, []), {"error": f"{type(e).__name__}: {e}"}
     diag["warnings"] = [str(w.message) for w in caught]
-    if diag.get("converged") is None and "error" not in diag:
-        # PoissonBayesMixedGLM.fit_map reports non-convergence only as a warning
-        diag["converged"] = not any("did not converge" in m for m in diag["warnings"])
+    if "error" not in diag:
+        diag["converged"] = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
     return frame, diag
 
 
-def _sm_poisson(name: str, d: pd.DataFrame, fixed: str) -> tuple[pd.DataFrame, dict]:
-    from statsmodels.genmod.bayes_mixed_glm import PoissonBayesMixedGLM
-
-    d = d.assign(log_usable_c=np.log(d["usable_s"]) - np.log(d["usable_s"]).mean(),
-                 pc=d["patient"].astype(str) + "|" + d["channel"].astype(str))
-    model = PoissonBayesMixedGLM.from_formula(
-        f"burst_count ~ {fixed} + log_usable_c",
-        {"patient": "0 + C(patient)", "channel": "0 + C(pc)"}, d)
-    res = model.fit_map()
-    names = model.exog_names[: model.k_fep]
-    est, se = np.asarray(res.fe_mean), np.asarray(res.fe_sd)
+def _wald_rows(params: pd.Series, cov: pd.DataFrame, combos: dict[str, pd.Series]) -> list[dict]:
     from scipy.stats import norm
-    terms = [dict(term=n, estimate=e, se=s, ci_low=e - 1.959964 * s,
-                  ci_high=e + 1.959964 * s, z=e / s, p=2 * norm.sf(abs(e / s)))
-             for n, e, s in zip(names, est, se)]
-    vc_sd = np.exp(np.asarray(res.vcp_mean))
-    diag = dict(family="poisson (PoissonBayesMixedGLM, fit_map)", n_obs=len(d),
-                n_patients=int(d["patient"].nunique()), n_channels=int(d["pc"].nunique()),
-                converged=None, re_sd=dict(zip(model.vcp_names, vc_sd.tolist())))
-    return _terms_frame(name, terms), diag
+
+    rows = []
+    for term, g in combos.items():
+        g = g.reindex(params.index).fillna(0.0)
+        est = float(g @ params)
+        se = float(np.sqrt(g @ cov.loc[params.index, params.index] @ g))
+        rows.append(dict(term=term, estimate=est, se=se, ci_low=est - 1.959964 * se,
+                         ci_high=est + 1.959964 * se, z=est / se, p=2 * norm.sf(abs(est / se))))
+    return rows
 
 
-def _sm_lmm(name: str, d: pd.DataFrame, response: str, fixed: str) -> tuple[pd.DataFrame, dict]:
+def _gee(name: str, d: pd.DataFrame, response: str, fixed: str, family: str, offset: bool,
+         per_location: bool = False) -> tuple[pd.DataFrame, dict]:
+    """Marginal (population-averaged) GEE: clusters = patients, exchangeable working correlation,
+    bias-reduced (Mancl-DeRouen) sandwich SEs for few clusters. ``nb``: NB2 variance with alpha
+    from a preliminary NB2 GLM of the same mean model (marginal overdispersion)."""
+    import statsmodels.api as sm
     import statsmodels.formula.api as smf
 
-    res = smf.mixedlm(f"{response} ~ {fixed}", d, groups=d["patient"],
-                      vc_formula={"channel": "0 + C(channel)"}).fit(reml=True)
-    ci = res.conf_int()
-    fe = res.fe_params.index
-    terms = [dict(term=t, estimate=res.params[t], se=res.bse[t], ci_low=ci.loc[t, 0],
-                  ci_high=ci.loc[t, 1], z=res.tvalues[t], p=res.pvalues[t]) for t in fe]
-    diag = dict(family="gaussian LMM (statsmodels MixedLM, REML)", n_obs=int(res.nobs),
-                n_patients=int(d["patient"].nunique()), converged=bool(res.converged))
-    return _terms_frame(name, terms), diag
+    off = np.log(d["usable_s"].astype(float)) if offset else None
+    formula = f"{response} ~ {fixed}"
+    diag: dict = {"n_obs": int(len(d)), "n_patients": int(d["patient"].nunique()),
+                  "cov_type": "bias_reduced", "working_correlation": "exchangeable (patient)"}
+    if family == "nb":
+        nb = smf.negativebinomial(formula, d, offset=off).fit(disp=0, maxiter=200)
+        alpha = float(nb.params["alpha"])
+        fam = sm.families.NegativeBinomial(alpha=alpha)
+        diag.update(family=f"GEE negative binomial (NB2, alpha={alpha:.4g} from NB2 GLM), log link",
+                    alpha=alpha)
+    elif family == "gamma":
+        fam = sm.families.Gamma(link=sm.families.links.Log())
+        diag["family"] = "GEE Gamma, log link"
+    else:
+        fam = sm.families.Gaussian()
+        diag["family"] = "GEE Gaussian, identity link"
+    res = smf.gee(formula, "patient", d, offset=off, family=fam,
+                  cov_struct=sm.cov_struct.Exchangeable()).fit(cov_type="bias_reduced")
+    params, cov = res.params, res.cov_params()
+    diag["working_corr"] = float(res.model.cov_struct.dep_params)
+    rows = _wald_rows(params, cov, {t: pd.Series({t: 1.0}) for t in params.index})
+    if per_location:
+        from patsy.contrasts import Sum
+
+        levels = sorted(d["location"].unique())
+        C = Sum().code_without_intercept(levels).matrix
+        ints = [f"night:C(location, Sum)[S.{lv}]" for lv in levels[:-1]]
+        combos = {f"night@{lv}": pd.Series({"night": 1.0, **dict(zip(ints, C[i]))})
+                  for i, lv in enumerate(levels)}
+        rows += _wald_rows(params, cov, combos)
+        R = np.zeros((len(ints), len(params)))
+        for j, t in enumerate(ints):
+            R[j, list(params.index).index(t)] = 1.0
+        w = res.wald_test(R, scalar=True)
+        diag["interaction_test"] = dict(method="robust Wald (GEE)", chisq=float(np.squeeze(w.statistic)),
+                                        df=len(ints), p=float(np.squeeze(w.pvalue)))
+    return _terms_frame(name, rows), diag
+
+
+_GEE_ROLES = {"primary": "primary_gee_nb", "primary_pooled": "primary_gee_nb_pooled",
+              "duration": "duration_gee_gamma", "aperiodic": "aperiodic_gee_gaussian",
+              "slot": "slot_gee_nb"}
 
 
 def _fit_statsmodels(data: pd.DataFrame, night: dict | None, slot: dict | None) -> dict:
     frames, diags = {}, {}
     if night is not None:
         d = data[data["subset"] == "day_night"]
-        fx = night["fixed_patsy"]
-        jobs = {
-            "primary_poisson_mixed": lambda: _sm_poisson("primary_poisson_mixed", d, fx),
-            "duration_lognormal_lmm": lambda: _sm_lmm(
-                "duration_lognormal_lmm",
-                d[(d["burst_count"] > 0) & (d["dur_mean_s"] > 0)].assign(
-                    log_dur=lambda x: np.log(x["dur_mean_s"])), "log_dur", fx),
-            "aperiodic_gaussian": lambda: _sm_lmm(
-                "aperiodic_gaussian", d[np.isfinite(d["ap_exponent"])], "ap_exponent", fx),
-        }
+        loc = night["terms"]["location"]
+        fx, pooled = night["fixed_patsy"], night["pooled_patsy"]
+        pos = d[(d["burst_count"] > 0) & (d["dur_mean_s"] > 0)]
+        jobs = {"primary_gee_nb": lambda: _gee("primary_gee_nb", d, "burst_count", fx, "nb", True,
+                                               per_location=loc)}
+        if loc:
+            jobs["primary_gee_nb_pooled"] = lambda: _gee("primary_gee_nb_pooled", d, "burst_count",
+                                                         pooled, "nb", True)
+        jobs["duration_gee_gamma"] = lambda: _gee("duration_gee_gamma", pos, "dur_mean_s", pooled,
+                                                  "gamma", False)
+        jobs["aperiodic_gee_gaussian"] = lambda: _gee(
+            "aperiodic_gee_gaussian", d[np.isfinite(d["ap_exponent"])], "ap_exponent", pooled,
+            "gaussian", False)
         for name, fn in jobs.items():
             frames[name], diags[name] = _sm_fit(name, fn)
-        if diags["primary_poisson_mixed"].get("error"):
-            raise RuntimeError(f"statsmodels primary model failed: "
-                               f"{diags['primary_poisson_mixed']['error']}")
+        for req in ("primary_gee_nb", "primary_gee_nb_pooled"):
+            if diags.get(req, {}).get("error"):
+                raise RuntimeError(f"statsmodels model {req} failed: {diags[req]['error']}")
     if slot is not None:
         d = data[data["subset"] == "slot"]
-        frames["slot_poisson_mixed"], diags["slot_poisson_mixed"] = _sm_fit(
-            "slot_poisson_mixed", lambda: _sm_poisson("slot_poisson_mixed", d, slot["fixed_patsy"]))
+        frames["slot_gee_nb"], diags["slot_gee_nb"] = _sm_fit(
+            "slot_gee_nb", lambda: _gee("slot_gee_nb", d, "burst_count", slot["fixed_patsy"], "nb", True))
     import statsmodels
     return {"frames": frames, "diags": diags, "versions": {"statsmodels": statsmodels.__version__},
-            "caveats": _FALLBACK_CAVEATS}
-
-
-_FALLBACK_NAMES = {"primary": "primary_poisson_mixed", "duration": "duration_lognormal_lmm",
-                   "aperiodic": "aperiodic_gaussian", "slot": "slot_poisson_mixed"}
+            "roles": _GEE_ROLES, "caveats": _FALLBACK_CAVEATS,
+            "interaction_test": diags.get("primary_gee_nb", {}).get("interaction_test")}
 
 
 # ------------------------------------------------------------------ run_models
 
-def _night_effects(frames: dict[str, pd.DataFrame], names: dict[str, str]) -> pd.DataFrame:
-    rows = []
-    for key in NIGHT_MODELS:
-        f = frames.get(names[key])
-        if f is None:
-            continue
-        r = f[f["term"] == "night"]
-        if len(r) != 1:
-            continue
-        r = r.iloc[0]
-        rows.append(dict(model=key, fitted_model=names[key], term="night", estimate=r.estimate,
-                         se=r.se, ci_low=r.ci_low, ci_high=r.ci_high, p=r.p, ratio=r.rate_ratio,
-                         ratio_ci_low=r.rr_ci_low, ratio_ci_high=r.rr_ci_high))
-    return pd.DataFrame(rows)
+HEADLINE_ALPHA = 0.05
+
+
+def _night_rows(frame: pd.DataFrame, terms: list[str]) -> pd.DataFrame:
+    return frame[frame["term"].isin(terms)]
+
+
+def _headline(fit: dict, terms: dict[str, bool]) -> tuple[dict, pd.DataFrame, pd.DataFrame]:
+    """Spec 5.7 headline rule. With an eligible location x night interaction: pooled (night row of
+    the no-interaction model) if the interaction test p >= 0.05, else per-location night rows of
+    the interaction model. Without one: pooled. Returns (headline record, estimates, primary
+    night rows for the BH family)."""
+    roles, frames = fit["roles"], fit["frames"]
+    full = frames[roles["primary"]].copy()
+    if not terms["location"]:
+        return ({"choice": "pooled", "lrt_p": None, "alpha": HEADLINE_ALPHA,
+                 "reason": "no eligible location x night interaction"},
+                full, _night_rows(full, ["night"]))
+    test = fit.get("interaction_test") or {}
+    p = test.get("p")
+    if p is not None and np.isfinite(p) and p >= HEADLINE_ALPHA:
+        est = frames[roles["primary_pooled"]].copy()
+        rec = {"choice": "pooled", "lrt_p": p, "alpha": HEADLINE_ALPHA,
+               "reason": "location x night interaction not significant", "test": test}
+        return rec, est, _night_rows(est, ["night"])
+    reason = ("location x night interaction significant" if p is not None and np.isfinite(p)
+              else "interaction test unavailable; not pooling")
+    # the interaction model's `night` is a sum-contrast mean over locations, not a pooled effect
+    full["term"] = full["term"].replace("night", "night_mean_over_locations")
+    rec = {"choice": "per_location", "lrt_p": p, "alpha": HEADLINE_ALPHA, "reason": reason,
+           "test": test}
+    return rec, full, full[full["term"].str.startswith("night@")]
+
+
+def _night_effects(primary_rows: pd.DataFrame, fit: dict) -> pd.DataFrame:
+    """Night rows of the BH family: the headline primary row(s), duration and aperiodic."""
+    roles, frames = fit["roles"], fit["frames"]
+    parts = [primary_rows.assign(role="primary")]
+    for key in ("duration", "aperiodic"):
+        f = frames.get(roles[key])
+        if f is not None:
+            parts.append(_night_rows(f, ["night"]).assign(role=key))
+    df = pd.concat(parts, ignore_index=True)
+    return pd.DataFrame(dict(model=df["role"], fitted_model=df["model"], term=df["term"],
+                             estimate=df["estimate"], se=df["se"], ci_low=df["ci_low"],
+                             ci_high=df["ci_high"], p=df["p"], ratio=df["rate_ratio"],
+                             ratio_ci_low=df["rr_ci_low"], ratio_ci_high=df["rr_ci_high"]))
 
 
 def _jsonable(o):
@@ -465,9 +562,16 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
     (glmmTMB if ``Rscript`` is on PATH, else the statsmodels fallback). Slot-design patients get a
     separate slot model (``result["slot"]``) when there are at least ``min_patients_mixed`` of them.
 
-    Returns ``engine``, ``engine_reason``, ``estimates`` (headline model terms; the ``night`` row
-    carries ``p_bh``), ``night_effects`` (night term of primary, duration and aperiodic models with
-    raw and BH-adjusted p), ``all_estimates`` (every fitted model), ``slot`` and ``diagnostics``.
+    ``engine`` is "none" when no night analysis runs. Headline rule (spec 5.7, recorded in
+    ``diagnostics["headline"]``): with an eligible location x night interaction, the interaction
+    and the no-interaction model are both fitted; interaction test p >= 0.05 -> "pooled" (``night``
+    row from the no-interaction model), else "per_location" (``night@<location>`` rows). Without
+    one -> "pooled". Secondary models use the no-interaction form.
+
+    Returns ``engine``, ``engine_reason``, ``estimates`` (headline model terms; headline night
+    rows carry ``p_bh``), ``night_effects`` (headline primary night row(s), duration and aperiodic
+    night terms, raw and BH-adjusted p), ``all_estimates`` (every fitted model), ``slot`` and
+    ``diagnostics``. CSV outputs carry an ``engine`` column.
     Writes ``stats_estimates.csv``, ``stats_night_effects.csv``, ``stats_diagnostics.json`` and the
     "stats" run record (with engine and reason) into ``out_dir``.
     """
@@ -478,6 +582,7 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
     n_perm, seed = int(st.get("n_perm", 10000)), int(st.get("seed", 0))
 
     md = model_data.copy()
+    md["night"] = md["night"].astype(bool).astype(int)
     if "design" not in md:
         md["design"] = "day_night"
     md["location"] = md["location"].fillna("unknown") if "location" in md else "unknown"
@@ -500,23 +605,25 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
 
     # ---- night analysis: engine choice
     night_spec = None
-    if n_dn < min_p:
+    if n_dn == 0:
+        engine, engine_reason = "none", "no day/night-design patients"
+        skipped["night"] = engine_reason
+    elif dn["night"].nunique() < 2:
+        engine, engine_reason = "none", "day/night rows contain only one period"
+        skipped["night"] = engine_reason
+    elif n_dn < min_p:
         engine = "permutation"
         engine_reason = (f"{n_dn} day/night-design patients < stats.min_patients_mixed ({min_p}); "
                          f"sign-flip test on per-patient night-day differences")
     else:
         engine, engine_reason = mixed_engine, mixed_reason
-        if dn["night"].nunique() < 2:
-            skipped["night"] = "day/night rows contain only one period"
-        else:
-            terms = _design_terms(dn)
-            dn = _with_epoch(dn, terms["epoch"])
-            fixed, reduced = _night_fixed(terms)
-            night_spec = dict(terms=terms, fixed=fixed, reduced=reduced,
-                              fixed_patsy=_night_fixed(terms, patsy=True)[0])
-            diagnostics["terms"] = terms
-    if n_dn == 0:
-        skipped["night"] = "no day/night-design patients"
+        terms = _design_terms(dn)
+        dn = _with_epoch(dn, terms["epoch"])
+        fixed, pooled = _night_fixed(terms)
+        fixed_p, pooled_p = _night_fixed(terms, patsy=True)
+        night_spec = dict(terms=terms, fixed=fixed, pooled=pooled, fixed_patsy=fixed_p,
+                          pooled_patsy=pooled_p)
+        diagnostics["terms"] = terms
 
     # ---- slot model
     slot_spec = None
@@ -525,7 +632,7 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
     elif n_sl < min_p:
         skipped["slot"] = f"{n_sl} slot-design patients < stats.min_patients_mixed ({min_p})"
     else:
-        ep = bool(sl.groupby("patient")["epoch"].nunique().max() > 1)
+        ep = _design_terms(sl)["epoch"]
         sl = _with_epoch(sl, ep)
         has_slots = sl["slot"].nunique() >= 2
         fixed = " + ".join((["slot"] if has_slots else []) + (["epoch"] if ep else [])) or "1"
@@ -536,23 +643,23 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
     # ---- fit
     frames: dict[str, pd.DataFrame] = {}
     model_diags: dict[str, dict] = {}
-    if engine == "permutation" and n_dn > 0:
+    night_effects = pd.DataFrame()
+    estimates = pd.DataFrame(columns=_EST_COLUMNS)
+    versions: dict = {}
+    if engine == "permutation":
         ne, perm = _run_permutation(dn, n_perm, seed)
         diagnostics["permutation"] = perm
-        ne["p_bh"] = bh_adjust(ne["p"]).to_numpy()
-        night_effects = ne
+        night_effects = ne.assign(fitted_model="permutation_sign_flip")
         estimates = pd.DataFrame([dict(model="permutation_sign_flip", term="night",
                                        estimate=r.estimate, se=np.nan, ci_low=np.nan,
                                        ci_high=np.nan, z=np.nan, p=r.p, rate_ratio=r.ratio,
                                        rr_ci_low=np.nan, rr_ci_high=np.nan)
                                   for r in ne.itertuples() if r.model == "primary"])
         frames["permutation_sign_flip"] = estimates.copy()
-    else:
-        night_effects = pd.DataFrame()
-        estimates = pd.DataFrame(columns=_EST_COLUMNS)
+        diagnostics["headline"] = {"choice": "pooled", "lrt_p": None, "alpha": HEADLINE_ALPHA,
+                                   "reason": "permutation engine (no location model)"}
 
-    mixed_night = night_spec if engine != "permutation" else None
-    slot_result: dict
+    mixed_night = night_spec if engine in ("glmmTMB", "statsmodels_fallback") else None
     if mixed_night is not None or slot_spec is not None:
         parts = []
         if mixed_night is not None:
@@ -562,51 +669,54 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
         data = pd.concat(parts, ignore_index=True)
         if rscript:
             fit = _fit_r(data, mixed_night, slot_spec, cfg)
-            names = _R_NAMES
-            slot_name = "slot_nb"
         else:
+            msg = ("Rscript not found: using the statsmodels GEE fallback (population-averaged, "
+                   "patient-clustered, bias-reduced sandwich SEs); see diagnostics['fallback_caveats']")
+            warnings.warn(msg)
+            diagnostics.setdefault("warnings", []).append(msg)
             fit = _fit_statsmodels(data, mixed_night, slot_spec)
-            names = {k: _FALLBACK_NAMES[k] for k in NIGHT_MODELS}
-            slot_name = _FALLBACK_NAMES["slot"]
             diagnostics["fallback_caveats"] = fit["caveats"]
         frames.update(fit["frames"])
         model_diags.update(fit["diags"])
-        diagnostics["versions"] = fit["versions"]
+        versions = fit["versions"]
+        diagnostics["versions"] = versions
+        roles = fit["roles"]
         if mixed_night is not None:
-            night_effects = _night_effects(fit["frames"], names)
-            night_effects["p_bh"] = bh_adjust(night_effects["p"]).to_numpy() \
-                if len(night_effects) else []
-            missing = [k for k in NIGHT_MODELS if k not in set(night_effects.get("model", []))]
-            if missing:
-                msg = f"no night estimate from model(s) {missing} (failed or term dropped)"
-                warnings.warn(msg)
-                diagnostics.setdefault("warnings", []).append(msg)
-            estimates = fit["frames"][names["primary"]].copy()
-            prim = model_diags[names["primary"]]
-            if not prim.get("pdHess", True) or prim.get("converged") is False:
-                msg = f"primary model {names['primary']}: converged={prim.get('converged')}, " \
-                      f"pdHess={prim.get('pdHess')}; estimates are unreliable"
-                warnings.warn(msg)
-                diagnostics.setdefault("warnings", []).append(msg)
+            headline, estimates, primary_rows = _headline(fit, mixed_night["terms"])
+            diagnostics["headline"] = headline
+            if headline.get("test"):
+                diagnostics["location_interaction"] = headline["test"]
+            night_effects = _night_effects(primary_rows, fit)
+            for key in NIGHT_MODELS:
+                if key not in set(night_effects["model"]):
+                    msg = f"no night estimate from the {key} model (failed or term dropped)"
+                    warnings.warn(msg)
+                    diagnostics.setdefault("warnings", []).append(msg)
+            for key in ("primary", "primary_pooled"):
+                dg = model_diags.get(roles[key])
+                if dg is not None and (dg.get("pdHess") is False or dg.get("converged") is False):
+                    msg = (f"{roles[key]}: converged={dg.get('converged')}, "
+                           f"pdHess={dg.get('pdHess')}; estimates are unreliable")
+                    warnings.warn(msg)
+                    diagnostics.setdefault("warnings", []).append(msg)
             if rscript:
                 nb, po = model_diags.get("primary_nb", {}), model_diags.get("primary_poisson", {})
                 diagnostics["aic"] = {"nbinom2": nb.get("aic"), "poisson": po.get("aic")}
                 diagnostics["dispersion_p"] = {"nbinom2": nb.get("dispersion_p"),
                                                "poisson": po.get("dispersion_p")}
-                if "lrt" in nb:
-                    diagnostics["location_interaction"] = nb["lrt"]
         if slot_spec is not None:
             slot_result = {"engine": mixed_engine, "terms": slot_spec["terms"],
-                           "estimates": fit["frames"][slot_name],
-                           "diagnostics": model_diags[slot_name]}
+                           "estimates": fit["frames"][roles["slot"]],
+                           "diagnostics": model_diags[roles["slot"]]}
         else:
             slot_result = {"skipped": skipped["slot"]}
     else:
         slot_result = {"skipped": skipped.get("slot", "not fitted")}
 
     if len(night_effects):
-        p_bh = night_effects.set_index("model")["p_bh"]
-        estimates["p_bh"] = np.where(estimates["term"] == "night", p_bh.get("primary", np.nan), np.nan)
+        night_effects["p_bh"] = bh_adjust(night_effects["p"]).to_numpy()
+        prim = night_effects[night_effects["model"] == "primary"].set_index("term")["p_bh"]
+        estimates["p_bh"] = estimates["term"].map(prim).astype(float)
     else:
         estimates["p_bh"] = np.nan
     all_estimates = pd.concat([f for f in frames.values() if len(f)], ignore_index=True) \
@@ -618,12 +728,17 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
               "night_effects": night_effects, "all_estimates": all_estimates, "slot": slot_result,
               "diagnostics": diagnostics}
 
-    all_estimates.to_csv(out_dir / "stats_estimates.csv", index=False)
-    night_effects.to_csv(out_dir / "stats_night_effects.csv", index=False)
+    slot_engine = slot_result.get("engine")
+    eng_col = all_estimates["model"].map(
+        lambda m: slot_engine if m in ("slot_nb", "slot_gee_nb") else engine)
+    all_estimates.assign(engine=eng_col.to_numpy()).to_csv(out_dir / "stats_estimates.csv", index=False)
+    night_effects.assign(engine=engine).to_csv(out_dir / "stats_night_effects.csv", index=False)
     (out_dir / "stats_diagnostics.json").write_text(json.dumps(
-        {"engine": engine, "engine_reason": engine_reason, "slot_engine": slot_result.get("engine"),
+        {"engine": engine, "engine_reason": engine_reason, "slot_engine": slot_engine,
          **diagnostics}, indent=2, default=_jsonable))
-    write_run_record(out_dir, cfg, "stats", extra={"engine": engine, "engine_reason": engine_reason,
-                                                    "slot": slot_result.get("engine") or
-                                                    slot_result.get("skipped")})
+    write_run_record(out_dir, cfg, "stats", extra={
+        "engine": engine, "engine_reason": engine_reason,
+        "slot": slot_engine or slot_result.get("skipped"),
+        "headline": (diagnostics.get("headline") or {}).get("choice"),
+        "model_versions": versions})
     return result

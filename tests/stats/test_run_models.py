@@ -20,12 +20,14 @@ TRUE_RR = 1.5
 
 
 def simulate(n_patients=10, n_channels=4, n_clips=80, theta=3.0, rr=TRUE_RR, seed=0,
-             locations=None, epochs_per_patient=1, design="day_night"):
+             locations=None, epochs_per_patient=1, design="day_night", loc_rr=None,
+             settings_unknown=False):
     """Model-ready rows: NB counts with patient and channel random intercepts.
 
     log mu = log(usable_s) + b0 + log(rr) * night + u_p + v_c(p); u ~ N(0, 0.5^2), v ~ N(0, 0.3^2);
     usable_s ~ U(60, 90); NB2 with size theta. Durations Gamma (shape 4, mean 0.15 s, no night
-    effect) where count > 0; aperiodic exponent Gaussian (no night effect).
+    effect) where count > 0; aperiodic exponent Gaussian (no night effect). ``loc_rr`` maps a
+    location to its own night rate ratio (overrides ``rr``).
     """
     rng = np.random.default_rng(seed)
     b0 = np.log(0.04)
@@ -33,12 +35,13 @@ def simulate(n_patients=10, n_channels=4, n_clips=80, theta=3.0, rr=TRUE_RR, see
     for p in range(n_patients):
         u = rng.normal(0, 0.5)
         loc = locations[p % len(locations)] if locations else "unknown"
+        prr = loc_rr[loc] if loc_rr else rr
         for c in range(n_channels):
             v = rng.normal(0, 0.3)
             for k in range(n_clips):
                 night = int(k % 2)
                 usable = rng.uniform(60, 90)
-                mu = usable * np.exp(b0 + np.log(rr) * night + u + v)
+                mu = usable * np.exp(b0 + np.log(prr) * night + u + v)
                 count = rng.negative_binomial(theta, theta / (theta + mu))
                 dur = rng.gamma(4.0, 0.15 / 4.0) if count > 0 else np.nan
                 rows.append(dict(
@@ -46,6 +49,7 @@ def simulate(n_patients=10, n_channels=4, n_clips=80, theta=3.0, rr=TRUE_RR, see
                     night=night, usable_s=usable, burst_count=int(count), dur_mean_s=dur,
                     ap_exponent=1.5 + u * 0.2 + rng.normal(0, 0.1),
                     epoch=f"e{k * epochs_per_patient // n_clips}", design=design,
+                    settings_unknown=settings_unknown,
                     slot=f"{(3 + 12 * night):02d}" if design == "slot" else None))
     return pd.DataFrame(rows)
 
@@ -108,14 +112,40 @@ def test_patient_without_rows_dropped(caplog):                         # Review 
     assert "P9" in caplog.text
 
 
-@pytest.mark.filterwarnings("ignore")
+@pytest.fixture(scope="module")
+def fallback_result(tmp_path_factory):
+    mp = pytest.MonkeyPatch()
+    mp.setattr(shutil, "which", lambda _: None)
+    try:
+        with pytest.warns(UserWarning, match="statsmodels GEE fallback"):
+            res = run_models(SIM, tmp_path_factory.mktemp("fb"), CFG)
+    finally:
+        mp.undo()
+    return res
+
+
 def test_fallback_when_no_r(tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda _: None)
-    res = run_models(SIM, tmp_path, CFG)
+    with pytest.warns(UserWarning, match="statsmodels GEE fallback"):
+        res = run_models(SIM, tmp_path, CFG)
     assert res["engine"] == "statsmodels_fallback"
     assert "Rscript" in res["engine_reason"]
     rr = res["estimates"].query("term == 'night'").rate_ratio.item()
     assert 1.3 < rr < 1.7
+    assert pd.read_csv(tmp_path / "stats_estimates.csv")["engine"].eq("statsmodels_fallback").all()
+    assert pd.read_csv(tmp_path / "stats_night_effects.csv")["engine"].eq("statsmodels_fallback").all()
+    assert any("population-averaged" in c for c in res["diagnostics"]["fallback_caveats"])
+    assert res["diagnostics"]["models"]["primary_gee_nb"]["converged"] is True
+
+
+@needs_r
+def test_fallback_gee_se_close_to_glmmtmb(fallback_result, r_result):
+    se_gee = fallback_result["estimates"].query("term == 'night'").se.item()
+    se_r = r_result["estimates"].query("term == 'night'").se.item()
+    assert abs(se_gee / se_r - 1) < 0.30
+    ne = fallback_result["night_effects"].set_index("model")
+    assert set(ne.index) == {"primary", "duration", "aperiodic"}
+    assert ne.loc["primary", "ratio_ci_low"] < TRUE_RR < ne.loc["primary", "ratio_ci_high"]
 
 
 def test_bh():
@@ -241,25 +271,124 @@ def test_r_secondary_models_and_bh(r_result):
     assert np.allclose(ne["p_bh"], bh_adjust(ne["p"]))
     assert r_result["estimates"].query("term == 'night'").p_bh.item() == ne.loc["primary", "p_bh"]
     assert r_result["slot"] == {"skipped": "no slot-design patients"}
+    assert r_result["diagnostics"]["headline"]["choice"] == "pooled"
+    assert r_result["diagnostics"]["headline"]["lrt_p"] is None
+
+
+LOC_RR = {"thalamic": 1.2, "hippocampal": 2.0}
 
 
 @needs_r
-def test_r_location_interaction_epochs_and_slot(tmp_path):
+def test_r_location_interaction_per_location_headline_epochs_and_slot(tmp_path):
     a = simulate(n_patients=8, n_channels=2, n_clips=40, seed=3,
-                 locations=["thalamic", "hippocampal"], epochs_per_patient=2)
+                 locations=list(LOC_RR), epochs_per_patient=2, loc_rr=LOC_RR)
     s = simulate(n_patients=6, n_channels=2, n_clips=40, seed=4, design="slot")
     s["patient"] = "S" + s["patient"]
     s["clip_id"] = "S" + s["clip_id"]
     res = run_models(pd.concat([a, s], ignore_index=True), tmp_path, CFG)
     d = res["diagnostics"]
     assert d["terms"] == {"location": True, "epoch": True}
-    terms = set(res["estimates"].term)
-    assert {"night", "night@thalamic", "night@hippocampal"} <= terms
-    assert any(t.startswith("epoch") for t in terms)
-    assert 0 <= d["location_interaction"]["p"] <= 1
+    h = d["headline"]
+    assert h["choice"] == "per_location" and h["lrt_p"] < 0.05 and h["alpha"] == 0.05
+    est = res["estimates"].set_index("term")
+    assert "night" not in est.index and "night_mean_over_locations" in est.index
+    for loc, rr in LOC_RR.items():
+        row = est.loc[f"night@{loc}"]
+        assert row.rr_ci_low < rr < row.rr_ci_high
+        assert np.isfinite(row.p_bh)
+    ne = res["night_effects"]
+    assert set(ne.loc[ne.model == "primary", "term"]) == {"night@thalamic", "night@hippocampal"}
+    assert np.allclose(ne["p_bh"], bh_adjust(ne["p"]))
+    assert any(t.startswith("epoch") for t in est.index)
     assert res["slot"]["engine"] == "glmmTMB"
     assert res["slot"]["estimates"].term.str.startswith("slot").any()
-    assert set(a.patient) == set(res["diagnostics"]["night_patients"])
+    assert set(a.patient) == set(d["night_patients"])
+
+
+@needs_r
+def test_r_location_without_interaction_pools(tmp_path):
+    a = simulate(n_patients=8, n_channels=2, n_clips=40, seed=5, locations=list(LOC_RR))
+    res = run_models(a, tmp_path, CFG)
+    h = res["diagnostics"]["headline"]
+    assert h["choice"] == "pooled" and h["lrt_p"] >= 0.05
+    night = res["estimates"].query("term == 'night'")
+    assert night.model.item() == "primary_nb_pooled"
+    assert night.rr_ci_low.item() < TRUE_RR < night.rr_ci_high.item()
+    assert not res["estimates"].term.str.startswith("night:").any()
+
+
+def test_fallback_location_interaction_per_location(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    a = simulate(n_patients=8, n_channels=2, n_clips=40, seed=3, locations=list(LOC_RR),
+                 loc_rr=LOC_RR)
+    with pytest.warns(UserWarning, match="fallback"):
+        res = run_models(a, tmp_path, CFG)
+    h = res["diagnostics"]["headline"]
+    assert h["choice"] == "per_location" and h["test"]["method"] == "robust Wald (GEE)"
+    est = res["estimates"].set_index("term")
+    for loc, rr in LOC_RR.items():
+        assert est.loc[f"night@{loc}", "rr_ci_low"] < rr < est.loc[f"night@{loc}", "rr_ci_high"]
+
+
+def test_month_epochs_never_enter_as_fixed_effects(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    md = simulate(n_patients=6, n_channels=2, n_clips=40, seed=6, epochs_per_patient=3,
+                  settings_unknown=True)
+    with pytest.warns(UserWarning):
+        res = run_models(md, tmp_path, CFG)
+    assert res["diagnostics"]["terms"]["epoch"] is False
+    assert not res["all_estimates"].term.str.contains("epoch").any()
+    known = md.assign(settings_unknown=False)
+    with pytest.warns(UserWarning):
+        res2 = run_models(known, tmp_path, CFG)
+    assert res2["diagnostics"]["terms"]["epoch"] is True
+    assert res2["estimates"].term.str.contains("epoch").any()
+
+
+def test_epoch_labels_only_known_epochs():
+    d = pd.DataFrame(dict(patient=["P0"] * 5 + ["P1"] * 3,
+                          epoch=["A", "A", "B", "2026-01", "2026-02", "X", "Y", "Y"],
+                          settings_unknown=[False, False, False, True, True, False, False, False]))
+    assert list(rm._epoch_labels(d)) == ["ref", "ref", "P0|B", "ref", "ref", "P1|X", "ref", "ref"]
+
+
+def test_prepare_carries_settings_unknown():
+    feats, clips, keep, epochs, design = _feature_inputs()
+    epochs["settings_unknown"] = epochs["clip_id"].str.startswith("P0")
+    md = prepare_model_data(feats, clips, keep, epochs, design)
+    assert md.loc[md.patient == "P0", "settings_unknown"].all()
+    assert not md.loc[md.patient != "P0", "settings_unknown"].any()
+
+
+def test_engine_none_when_nothing_fitted(tmp_path):
+    md = SIM[SIM.patient.isin(["P0", "P1"])].assign(design="slot", slot="03")
+    res = run_models(md, tmp_path, CFG)
+    assert res["engine"] == "none" and res["diagnostics"]["skipped"]["night"]
+    assert "slot-design patients" in res["slot"]["skipped"]
+
+
+def test_run_models_accepts_boolean_night(tmp_path):
+    md = SIM.query("patient in ['P0','P1','P2']").assign(night=lambda x: x.night.astype(bool))
+    res = run_models(md, tmp_path, CFG)
+    assert res["engine"] == "permutation" and 1.2 < res["estimates"].rate_ratio.item() < 1.9
+
+
+def test_r_timeout_bytes_stderr_decoded(tmp_path, monkeypatch):
+    import subprocess
+
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired(cmd="Rscript", timeout=1, stderr=b"slow fit here")
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/Rscript")
+    monkeypatch.setattr(subprocess, "run", boom)
+    with pytest.raises(RuntimeError, match="slow fit here") as ei:
+        run_models(SIM, tmp_path, CFG)
+    assert "b'" not in str(ei.value)
+
+
+def test_run_record_extra_cannot_override_core_keys(tmp_path):
+    from rnsbursts.runrecord import write_run_record
+    with pytest.raises(ValueError, match="collide"):
+        write_run_record(tmp_path, CFG, "stats", extra={"stage": "x"})
 
 
 @needs_r
@@ -277,6 +406,9 @@ def test_r_run_record_and_outputs(r_result, tmp_path_factory):
     rec = next(out.glob("r*/run_record_stats.json"))
     data = json.loads(rec.read_text())
     assert data["engine"] == "glmmTMB" and data["stage"] == "stats"
+    assert data["headline"] == "pooled"
+    assert data["model_versions"]["glmmTMB_version"] and data["model_versions"]["DHARMa_version"]
+    assert pd.read_csv(rec.parent / "stats_estimates.csv")["engine"].eq("glmmTMB").all()
     assert (rec.parent / "stats_estimates.csv").exists()
     assert (rec.parent / "stats_diagnostics.json").exists()
 
@@ -284,8 +416,10 @@ def test_r_run_record_and_outputs(r_result, tmp_path_factory):
 def test_fallback_marks_nonconvergence_from_warning():
     import warnings as w
 
+    from statsmodels.tools.sm_exceptions import ConvergenceWarning
+
     def fn():
-        w.warn("Laplace fitting did not converge, |gradient|=0.01")
-        return rm._terms_frame("primary_poisson_mixed", []), {"converged": None}
-    _, diag = rm._sm_fit("primary_poisson_mixed", fn)
-    assert diag["converged"] is False and "did not converge" in diag["warnings"][0]
+        w.warn("Iteration limit reached prior to convergence", ConvergenceWarning)
+        return rm._terms_frame("primary_gee_nb", []), {}
+    _, diag = rm._sm_fit("primary_gee_nb", fn)
+    assert diag["converged"] is False and "convergence" in diag["warnings"][0]
