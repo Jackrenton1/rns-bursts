@@ -138,6 +138,102 @@ def test_example_clip_svg(tmp_path, cfg, rng):
     assert "CH1" not in txt
 
 
-def test_no_text_smaller_than_nine_pt():
-    assert F.STYLE["font.size"] >= 9 and F.STYLE["xtick.labelsize"] >= 9
-    assert F.STYLE["font.family"] == ["sans-serif"]
+def test_defaults_match_config(cfg):
+    assert F.ALPHA == cfg["coupling"]["alpha"]
+    assert tuple(cfg["day_hours"]) == F.DAY_HOURS
+
+
+def test_rate_by_hour_x_positions(tmp_path, monkeypatch):
+    seen = {}
+    import matplotlib.axes as max
+    orig = max.Axes.plot
+
+    def spy(self, *a, **k):
+        if k.get("color") == "k":
+            seen["x"] = list(a[0])
+        return orig(self, *a, **k)
+
+    monkeypatch.setattr(max.Axes, "plot", spy)
+    f = pd.DataFrame([dict(patient="a", clip_id="c1", timestamp=pd.Timestamp("2026-05-05 03:00", tz="UTC"),
+                           trigger="scheduled", channel="CH1", band="beta", burst_rate_per_s=0.2)])
+    F.fig_rate_by_hour(f, "America/New_York", tmp_path, "svg")
+    assert seen["x"] == [23.5]
+    F.fig_rate_by_hour(f, "Asia/Tokyo", tmp_path, "svg")
+    assert seen["x"] == [12.5]
+
+
+def test_rate_by_hour_day_hours_label_and_shading(tmp_path, rng):
+    p = F.fig_rate_by_hour(_features(rng), "America/New_York", tmp_path, "svg", day_hours=(8, 20))
+    assert "20:00-08:00" in _svg_text(p)
+
+
+def test_rate_by_hour_empty_inputs(tmp_path, rng):
+    assert "No beta-band rows" in _svg_text(F.fig_rate_by_hour(pd.DataFrame(), "UTC", tmp_path, "svg"))
+    nb = _features(rng).assign(band="low_gamma")
+    assert "No beta-band rows" in _svg_text(F.fig_rate_by_hour(nb, "UTC", tmp_path, "svg"))
+    nat = _features(rng).assign(timestamp=pd.NaT)
+    assert "No beta-band rows" in _svg_text(F.fig_rate_by_hour(nat, "UTC", tmp_path, "svg"))
+    part = _features(rng)
+    part.loc[0, "timestamp"] = pd.NaT
+    assert F.fig_rate_by_hour(part, "UTC", tmp_path, "svg").exists()
+
+
+def test_columnless_empty_frames(tmp_path):
+    e = pd.DataFrame()
+    assert F.fig_ap_exponent(e, tmp_path, "svg").exists()
+    assert F.fig_night_forest(e, {"choice": "pooled"}, tmp_path, "svg").exists()
+    assert F.fig_comodulograms(e, tmp_path, "svg").exists()
+
+
+def test_comodulograms_alpha_in_legend(tmp_path):
+    txt = _svg_text(F.fig_comodulograms(_coupling(), tmp_path, "svg", alpha=0.01))
+    assert "p &lt; 0.01" in txt or "p < 0.01" in txt
+
+
+def test_comodulograms_caption_counts(tmp_path):
+    txt = _svg_text(F.fig_comodulograms(_coupling(), tmp_path, "svg"))
+    assert "gated 3" in txt and "3 cross-channel rows not shown" in txt
+
+
+def test_comodulograms_all_gated(tmp_path):
+    c = _coupling()
+    c = c[c.status == "gated"]
+    txt = _svg_text(F.fig_comodulograms(c, tmp_path, "svg"))
+    assert "No local coupling estimates" in txt and "gated 3" in txt
+
+
+def test_comodulograms_nan_p_not_labelled_ns(tmp_path):
+    c = _coupling()
+    c.loc[(c.status == "ok") & (c.kind == "local"), "p_surrogate"] = np.nan
+    txt = _svg_text(F.fig_comodulograms(c, tmp_path, "svg"))
+    assert "no p-value" in txt and "p ≥" not in txt
+
+
+def test_example_clip_name_suffix(tmp_path, cfg, rng):
+    clip, _ = make_clip(rng, exponent=1.5, dur_s=40)
+    a = F.fig_example_clip(clip, [], tmp_path, "svg", name="a")
+    b = F.fig_example_clip(clip, [], tmp_path, "svg", name="b")
+    assert a != b and a.exists() and b.exists()
+
+
+def test_rendered_text_at_least_nine_pt(tmp_path, rng):
+    """Every text artist on every figure is >= 9 pt (checked on the live figures)."""
+    import matplotlib.pyplot as plt
+    seen = []
+    orig = F._save
+
+    def spy(fig, *a, **k):
+        seen.append(min(t.get_fontsize() for t in fig.findobj(plt.Text) if t.get_text().strip()))
+        return orig(fig, *a, **k)
+
+    F._save = spy
+    try:
+        F.fig_rate_by_hour(_features(rng), "UTC", tmp_path)
+        F.fig_ap_exponent(_features(rng), tmp_path)
+        F.fig_comodulograms(_coupling(), tmp_path)
+        F.fig_night_forest(_estimates(), {"choice": "pooled"}, tmp_path)
+        clip, _ = make_clip(rng, exponent=1.5, dur_s=20)
+        F.fig_example_clip(clip, [], tmp_path)
+    finally:
+        F._save = orig
+    assert len(seen) == 5 and min(seen) >= 9

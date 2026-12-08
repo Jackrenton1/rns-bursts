@@ -73,3 +73,6 @@ coupling:
   max_clips_per_patient: 20  # scheduled clips analysed per patient (evenly spaced in time)
   phase_step_hz: 1         # comodulogram phase-frequency grid step
   amp_step_hz: 2           # amplitude-frequency grid step
+  alpha: 0.05              # figure marker threshold on raw p_surrogate (descriptive, not a test)
+descriptive:
+  pretrigger_s: 30         # non-scheduled clips: analyse the first this-many seconds

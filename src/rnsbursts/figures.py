@@ -18,8 +18,11 @@ import matplotlib.ticker  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from .timeofday import to_local  # noqa: E402
+from .timeofday import DAY_HOURS, to_local  # noqa: E402
 from .types import Burst, Clip  # noqa: E402
+
+# Defaults equal config/default.yaml (guarded by a test); callers should pass the config values.
+ALPHA = 0.05
 
 # Okabe-Ito
 OI = {"black": "#000000", "orange": "#E69F00", "sky": "#56B4E9", "green": "#009E73",
@@ -68,21 +71,30 @@ def _jitter(n, width, seed=0):
 
 # ------------------------------------------------------------------------------- figures
 
-def fig_rate_by_hour(features: pd.DataFrame, tz: str, out_dir: Path, fmt: str = "png") -> Path:
-    """Beta burst rate (clip mean over channels) against local hour of day, all clips, by trigger."""
+def fig_rate_by_hour(features: pd.DataFrame, tz: str, out_dir: Path, fmt: str = "png",
+                     day_hours: tuple[int, int] = DAY_HOURS) -> Path:
+    """Beta burst rate (clip mean over channels) against local hour of day, all clips, by trigger.
+    Night (local hour >= day_hours[1] or < day_hours[0]) is shaded."""
+    d0, d1 = day_hours
     with plt.rc_context(STYLE):
         fig, ax = plt.subplots(figsize=(7.5, 4.2))
-        d = features[features["band"] == "beta"]
-        if len(d) == 0:
+        need = {"band", "clip_id", "timestamp", "trigger", "burst_rate_per_s"}
+        d = features[features["band"] == "beta"] if need <= set(features.columns) else None
+        if d is not None:
+            d = d.dropna(subset=["timestamp"])
+        if d is None or len(d) == 0:
             _note(ax, "No beta-band rows")
         else:
             clip = d.groupby("clip_id", as_index=False).agg(
                 timestamp=("timestamp", "first"), trigger=("trigger", "first"),
                 rate=("burst_rate_per_s", "mean"))
             loc = to_local(clip["timestamp"], tz)
+            clip = clip[loc.notna()]
+            loc = loc[loc.notna()]
             clip["hour"] = loc.dt.hour + loc.dt.minute / 60.0
-            for x0, x1 in ((0, 7), (19, 24)):
-                ax.axvspan(x0, x1, color="0.93", zorder=0, lw=0)
+            for x0, x1 in ((0, d0), (d1, 24)):
+                if x1 > x0:
+                    ax.axvspan(x0, x1, color="0.93", zorder=0, lw=0)
             for i, (trig, g) in enumerate(clip.groupby("trigger")):
                 ax.scatter((g["hour"] + _jitter(len(g), 0.25, i)) % 24, g["rate"], s=18, alpha=0.75,
                            color=_CYCLE[i % len(_CYCLE)], label=f"{trig} (n={len(g)})", lw=0)
@@ -91,7 +103,7 @@ def fig_rate_by_hour(features: pd.DataFrame, tz: str, out_dir: Path, fmt: str = 
             ax.set_xlim(0, 24)
             ax.set_xticks(range(0, 25, 3))
             ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1.0))
-        ax.set_xlabel("Local hour of day (h); shaded = night")
+        ax.set_xlabel(f"Local hour of day (h); shaded = night ({d1:02d}:00-{d0:02d}:00)")
         ax.set_ylabel("Beta burst rate (bursts/s)")
         ax.set_title("Beta burst rate by local hour (descriptive)", loc="left")
         fig.tight_layout()
@@ -100,7 +112,7 @@ def fig_rate_by_hour(features: pd.DataFrame, tz: str, out_dir: Path, fmt: str = 
 
 def _night_rows(estimates: pd.DataFrame, headline: dict) -> pd.DataFrame:
     e = estimates
-    if len(e) == 0 or "term" not in e:
+    if len(e) == 0 or not {"term", "rate_ratio", "rr_ci_low", "rr_ci_high"} <= set(e.columns):
         return e.iloc[0:0]
     per_loc = (headline or {}).get("choice") == "per_location"
     t = e["term"].astype(str)
@@ -122,7 +134,7 @@ def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt
         if len(d) == 0:
             _note(ax, "No night estimates available")
         else:
-            multi = d["model"].nunique() > 1 if "model" in d else False
+            multi = "model" in d and d["model"].nunique() > 1
             labels = []
             for r in d.itertuples():
                 term = str(r.term)
@@ -145,17 +157,18 @@ def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt
             ax.set_yticks(y)
             ax.set_yticklabels(labels)
             ax.set_ylim(-0.7, len(d) - 0.3)
-            ax.set_xlabel("Rate ratio, night vs day (log scale; 95% CI)")
+            ax.set_xlabel("Ratio, night vs day (log scale; 95% CI)")
         ax.set_title(f"Night effect (engine: {engine}; headline: {choice})", loc="left")
         fig.tight_layout()
         return _save(fig, out_dir, "night_forest", fmt)
 
 
 def fig_example_clip(clip: Clip, bursts: list[Burst], out_dir: Path, fmt: str = "png",
-                     channel: int = 0, window_s: float = 10.0, patients: Iterable[str] | None = None
-                     ) -> Path:
+                     channel: int = 0, window_s: float = 10.0, patients: Iterable[str] | None = None,
+                     name: str = "") -> Path:
     """Raw trace of one channel (µV against s) with detected bursts shaded, in a ``window_s``
-    window that starts just before the first burst of that channel (or at 0 s)."""
+    window that starts just before the first burst of that channel (or at 0 s). ``name`` is a suffix
+    for the file name (``example_clip_<name>.<fmt>``) so several examples can coexist."""
     ch = clip.channels[channel]
     pseudonym = _labels([clip.patient], patients)[clip.patient]
     mine = sorted((b for b in bursts if b.channel == ch.label), key=lambda b: b.onset_s)
@@ -184,14 +197,15 @@ def fig_example_clip(clip: Clip, bursts: list[Burst], out_dir: Path, fmt: str = 
         where = "" if ch.location == "unknown" else f", {ch.location} channel"
         ax.set_title(f"Example clip, {pseudonym}{where}", loc="left")
         fig.tight_layout()
-        return _save(fig, out_dir, "example_clip", fmt)
+        return _save(fig, out_dir, f"example_clip_{name}" if name else "example_clip", fmt)
 
 
 def fig_ap_exponent(features: pd.DataFrame, out_dir: Path, fmt: str = "png",
                     patients: Iterable[str] | None = None) -> Path:
     """Per-patient distributions of the aperiodic exponent (beta rows: one per clip x channel)."""
-    d = features[features["band"] == "beta"].dropna(subset=["ap_exponent"])
-    lab = _labels(features["patient"].unique(), patients)
+    ok = {"band", "patient", "ap_exponent"} <= set(features.columns)
+    d = features[features["band"] == "beta"].dropna(subset=["ap_exponent"]) if ok else features.iloc[0:0]
+    lab = _labels(features["patient"].unique() if "patient" in features else [], patients)
     with plt.rc_context(STYLE):
         fig, ax = plt.subplots(figsize=(max(4.5, 0.9 * len(lab) + 2.5), 4.0))
         if len(d) == 0:
@@ -216,43 +230,63 @@ def fig_ap_exponent(features: pd.DataFrame, out_dir: Path, fmt: str = "png",
 
 
 def fig_comodulograms(coupling: pd.DataFrame, out_dir: Path, fmt: str = "png",
-                      patients: Iterable[str] | None = None) -> Path:
+                      patients: Iterable[str] | None = None, alpha: float = ALPHA) -> Path:
     """Per-patient distributions of the local PAC summary MI, one panel per mode (modes are never
-    pooled); rows with ``p_surrogate < 0.05`` are filled, others open. Gated / too_short / flat
-    rows are counted in a text line, not plotted."""
-    c = coupling
-    lab = _labels(c["patient"].unique() if len(c) else [], patients)
-    local = c[(c["kind"] == "local") & (c["status"] == "ok") & c["mi"].notna()] if len(c) else c
-    skipped = c[c["status"] != "ok"] if len(c) else c
-    counts = skipped["status"].value_counts().to_dict() if len(skipped) else {}
-    modes = sorted(local["mode"].unique()) if len(local) else []
+    pooled); rows with ``p_surrogate < alpha`` are filled, others open, rows without a p-value are
+    drawn as grey crosses. Local rows that are not ok (gated / too_short / flat_signal) and rows
+    with no MI are counted in a text line, not plotted; cross-channel rows are counted separately."""
+    cols = {"patient", "kind", "status", "mi", "mode", "p_surrogate"}
+    c = coupling if cols <= set(coupling.columns) else pd.DataFrame(columns=sorted(cols))
+    lab = _labels(c["patient"].unique(), patients)
+    is_local = c["kind"] == "local"
+    n_cross = int((~is_local).sum())
+    loc_rows = c[is_local]
+    plot = loc_rows[(loc_rows["status"] == "ok") & loc_rows["mi"].notna()]
+    skipped = loc_rows.drop(plot.index)
+    counts = (skipped["status"].fillna("unknown").where(skipped["status"] != "ok", "ok_no_MI")
+              .value_counts().to_dict())
+    modes = sorted(plot["mode"].unique())
     with plt.rc_context(STYLE):
         n = max(1, len(modes))
         fig, axes = plt.subplots(1, n, figsize=(max(5.0, 3.8 * n), 4.4), sharey=True, squeeze=False)
         axes = axes[0]
         if not modes:
             _note(axes[0], "No local coupling estimates")
+        has_nan_p = has_ns = has_sig = False
         for ax, mode in zip(axes, modes):
-            g = local[local["mode"] == mode]
+            g = plot[plot["mode"] == mode]
             order = [p for p in lab if p in set(g["patient"])]
             for i, p in enumerate(order):
                 v = g[g["patient"] == p]
-                sig = v["p_surrogate"].to_numpy(float) < 0.05
+                pv = v["p_surrogate"].to_numpy(float)
+                nop = np.isnan(pv)
+                has_nan_p |= bool(nop.any())
+                sig = ~nop & (pv < alpha)
                 x = i + _jitter(len(v), 0.18, i)
                 mi = v["mi"].to_numpy(float)
-                ax.scatter(x[~sig], mi[~sig], s=22, facecolors="none", edgecolors=OI["blue"], lw=1)
+                ns = ~nop & ~sig
+                has_ns |= bool(ns.any())
+                has_sig |= bool(sig.any())
+                ax.scatter(x[ns], mi[ns], s=22, facecolors="none", edgecolors=OI["blue"], lw=1)
                 ax.scatter(x[sig], mi[sig], s=22, color=OI["vermillion"], lw=0)
+                ax.scatter(x[nop], mi[nop], s=26, marker="x", color="0.4", lw=1)
             ax.set_xticks(range(len(order)))
             ax.set_xticklabels([lab[p] for p in order])
             ax.set_xlabel("Patient")
             ax.set_title(mode, fontsize=10)
         axes[0].set_ylabel("Mean modulation index (MI, unitless)")
-        axes[-1].scatter([], [], s=22, color=OI["vermillion"], label="p < 0.05 (surrogate)")
-        axes[-1].scatter([], [], s=22, facecolors="none", edgecolors=OI["blue"], label="p ≥ 0.05")
+        if has_sig or not has_nan_p:
+            axes[-1].scatter([], [], s=22, color=OI["vermillion"], label=f"p < {alpha:g} (surrogate)")
+        if has_ns or not has_nan_p:
+            axes[-1].scatter([], [], s=22, facecolors="none", edgecolors=OI["blue"],
+                             label=f"p \u2265 {alpha:g}")
+        if has_nan_p:
+            axes[-1].scatter([], [], s=26, marker="x", color="0.4", label="no p-value")
         axes[-1].legend(frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1.0))
         fig.suptitle("Coupling summary (MI)", x=0.01, ha="left")
-        cap = ("Not plotted: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
-               if counts else "Not plotted: none (gated / too_short / flat_signal rows: 0)")
-        fig.text(0.01, 0.0, f"{cap}; cross-channel rows excluded.", ha="left", va="top", fontsize=9)
+        cap = ("Local rows not plotted: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+               if counts else "Local rows not plotted: none")
+        fig.text(0.01, 0.0, f"{cap}; {n_cross} cross-channel rows not shown.", ha="left", va="top",
+                 fontsize=9)
         fig.tight_layout(rect=(0, 0.03, 1, 0.95))
         return _save(fig, out_dir, "coupling_summary", fmt)
