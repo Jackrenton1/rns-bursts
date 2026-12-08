@@ -398,7 +398,7 @@ def _exclusion(source, clips, cfg, before_h, after_h):
     design = time_design(kept, tz=tz, day_hours=dh, min_distinct_hours=td["min_distinct_hours"],
                          min_clips_per_period=td["min_clips_per_period"])
     return dict(seizures=seizures, seizure_source=sz_source, keep=keep, epochs=epochs, audit=audit,
-                design=design)
+                design=design, kept_ids=set(zip(kept["patient"], kept["clip_id"])))
 
 
 EXCLUSION_COLUMNS = ["patient", "clip_id", "channel", "reason"]
@@ -540,8 +540,8 @@ def cmd_run(args) -> int:
         log.info("coupling skipped (--no-coupling)")
     else:
         log.info("coupling")
-        coupling = coupling_table(source, cfg, out)
-        outputs.append("coupling.csv")
+        coupling = coupling_table(source, cfg, out, keep_clips=ex["kept_ids"])
+        outputs += ["coupling.csv", "coupling_comod.npz"]
 
     log.info("pre-trigger summary")
     pre = pretrigger_summary(source, cfg, k)
@@ -562,8 +562,11 @@ def cmd_run(args) -> int:
     if ex_fig is not None:
         figs.append(ex_fig)
     if coupling is not None:
-        figs.append(F.fig_comodulograms(coupling, fig_dir, fmt, alpha=cfg["coupling"]["alpha"],
-                                        patients=patients))
+        from .coupling import load_comod
+
+        figs.append(F.fig_coupling_mi(coupling, fig_dir, fmt, alpha=cfg["coupling"]["alpha"],
+                                      patients=patients))
+        figs.append(F.fig_comodulograms(load_comod(out / "coupling_comod.npz"), fig_dir, fmt))
     write_run_record(out, cfg, "figures", extra={"files": [str(p.relative_to(out)) for p in figs]})
 
     write_run_record(out, cfg, "run", extra={

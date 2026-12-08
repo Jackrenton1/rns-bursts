@@ -244,11 +244,12 @@ def fig_ap_exponent(features: pd.DataFrame, out_dir: Path, fmt: str = "png",
         return _save(fig, out_dir, "ap_exponent", fmt)
 
 
-def fig_comodulograms(coupling: pd.DataFrame, out_dir: Path, fmt: str = "png",
-                      patients: Iterable[str] | None = None, alpha: float = ALPHA) -> Path:
-    """Per-patient distributions of the local PAC summary MI, one panel per mode (modes are never
-    pooled); rows with ``p_surrogate < alpha`` are filled, others open, rows without a p-value are
-    drawn as grey crosses. Local rows that are not ok (gated / too_short / flat_signal) and rows
+def fig_coupling_mi(coupling: pd.DataFrame, out_dir: Path, fmt: str = "png",
+                    patients: Iterable[str] | None = None, alpha: float = ALPHA) -> Path:
+    """``coupling_mi_distribution``: per-patient distributions of the local PAC summary MI (the
+    grid mean of each comodulogram), one panel per mode (modes are never pooled); rows with
+    ``p_surrogate < alpha`` are filled, others open, rows without a p-value are drawn as grey
+    crosses. The comodulograms themselves are ``fig_comodulograms``. Local rows that are not ok (gated / too_short / flat_signal) and rows
     with no MI are counted in a text line, not plotted; cross-channel rows are counted separately."""
     cols = {"patient", "kind", "status", "mi", "mode", "p_surrogate"}
     c = coupling if cols <= set(coupling.columns) else pd.DataFrame(columns=sorted(cols))
@@ -298,10 +299,40 @@ def fig_comodulograms(coupling: pd.DataFrame, out_dir: Path, fmt: str = "png",
         if has_nan_p:
             axes[-1].scatter([], [], s=26, marker="x", color="0.4", label="no p-value")
         axes[-1].legend(frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1.0))
-        fig.suptitle("Coupling summary (MI)", x=0.01, ha="left")
+        fig.suptitle("Coupling MI distribution (local channels)", x=0.01, ha="left")
         cap = ("Local rows not plotted: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
                if counts else "Local rows not plotted: none")
         fig.text(0.01, 0.0, f"{cap}; {n_cross} cross-channel rows not shown.", ha="left", va="top",
                  fontsize=9)
         fig.tight_layout(rect=(0, 0.03, 1, 0.95))
-        return _save(fig, out_dir, "coupling_summary", fmt)
+        return _save(fig, out_dir, "coupling_mi_distribution", fmt)
+
+
+def fig_comodulograms(comod: dict, out_dir: Path, fmt: str = "png") -> Path:
+    """``comodulograms``: the mean local comodulogram per (mode, low-pass) from
+    ``coupling.load_comod`` (spec 5.11), one panel each; modes and low-pass settings are never
+    pooled. Pooled over patients and clips; descriptive (significance is per row in
+    ``coupling.csv``). Cells no channel-clip covered are blank."""
+    keys = sorted(comod, key=lambda k: (k[0], k[1]))
+    with plt.rc_context(STYLE):
+        n = max(1, len(keys))
+        fig, axes = plt.subplots(1, n, figsize=(max(5.0, 4.2 * n), 4.2), squeeze=False)
+        axes = axes[0]
+        if not keys:
+            _note(axes[0], "No comodulograms (coupling not run on any channel)")
+        for ax, key in zip(axes, keys):
+            v = comod[key]
+            ph, am, c = np.asarray(v["phase_hz"]), np.asarray(v["amp_hz"]), np.asarray(v["comod"])
+            dp = ph[1] - ph[0] if ph.size > 1 else 1.0
+            da = am[1] - am[0] if am.size > 1 else 1.0
+            im = ax.imshow(np.ma.masked_invalid(c.T), origin="lower", aspect="auto", cmap="viridis",
+                           extent=(ph[0] - dp / 2, ph[-1] + dp / 2, am[0] - da / 2, am[-1] + da / 2))
+            cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
+            cb.set_label("Mean MI (unitless)")
+            ax.set_xlabel("Phase frequency (Hz)")
+            ax.set_ylabel("Amplitude frequency (Hz)")
+            ax.set_title(f"{key[0]}, low-pass {key[1]:g} Hz\n(n = {int(v['n_clips'])} channel-clips)",
+                         fontsize=10)
+        fig.suptitle("Mean comodulograms by coupling mode and low-pass setting", x=0.01, ha="left")
+        fig.tight_layout(rect=(0, 0, 1, 0.94))
+        return _save(fig, out_dir, "comodulograms", fmt)

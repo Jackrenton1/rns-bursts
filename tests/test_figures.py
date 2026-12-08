@@ -94,18 +94,19 @@ def test_ap_exponent_svg(tmp_path, rng):
     _assert_clean(p)
 
 
-def test_comodulograms_svg(tmp_path):
-    p = F.fig_comodulograms(_coupling(), tmp_path, "svg")
+def test_coupling_mi_svg(tmp_path):
+    p = F.fig_coupling_mi(_coupling(), tmp_path, "svg")
     txt = _svg_text(p)
-    assert "Coupling summary (MI)" in txt and "gated" in txt
+    assert "Coupling MI distribution (local channels)" in txt and "gated" in txt
+    assert p.stem == "coupling_mi_distribution"
     assert "chan_80_100" in txt and "beta_lowgamma" in txt
     _assert_clean(p)
 
 
-def test_comodulograms_cross_rows_not_plotted(tmp_path):
+def test_coupling_mi_cross_rows_not_plotted(tmp_path):
     c = _coupling()
     c = c[c.kind == "cross"]
-    p = F.fig_comodulograms(c, tmp_path, "svg")
+    p = F.fig_coupling_mi(c, tmp_path, "svg")
     assert p.exists()
 
 
@@ -182,30 +183,30 @@ def test_columnless_empty_frames(tmp_path):
     e = pd.DataFrame()
     assert F.fig_ap_exponent(e, tmp_path, "svg").exists()
     assert F.fig_night_forest(e, {"choice": "pooled"}, tmp_path, "svg").exists()
-    assert F.fig_comodulograms(e, tmp_path, "svg").exists()
+    assert F.fig_coupling_mi(e, tmp_path, "svg").exists()
 
 
-def test_comodulograms_alpha_in_legend(tmp_path):
-    txt = _svg_text(F.fig_comodulograms(_coupling(), tmp_path, "svg", alpha=0.01))
+def test_coupling_mi_alpha_in_legend(tmp_path):
+    txt = _svg_text(F.fig_coupling_mi(_coupling(), tmp_path, "svg", alpha=0.01))
     assert "p &lt; 0.01" in txt or "p < 0.01" in txt
 
 
-def test_comodulograms_caption_counts(tmp_path):
-    txt = _svg_text(F.fig_comodulograms(_coupling(), tmp_path, "svg"))
+def test_coupling_mi_caption_counts(tmp_path):
+    txt = _svg_text(F.fig_coupling_mi(_coupling(), tmp_path, "svg"))
     assert "gated 3" in txt and "3 cross-channel rows not shown" in txt
 
 
-def test_comodulograms_all_gated(tmp_path):
+def test_coupling_mi_all_gated(tmp_path):
     c = _coupling()
     c = c[c.status == "gated"]
-    txt = _svg_text(F.fig_comodulograms(c, tmp_path, "svg"))
+    txt = _svg_text(F.fig_coupling_mi(c, tmp_path, "svg"))
     assert "No local coupling estimates" in txt and "gated 3" in txt
 
 
-def test_comodulograms_nan_p_not_labelled_ns(tmp_path):
+def test_coupling_mi_nan_p_not_labelled_ns(tmp_path):
     c = _coupling()
     c.loc[(c.status == "ok") & (c.kind == "local"), "p_surrogate"] = np.nan
-    txt = _svg_text(F.fig_comodulograms(c, tmp_path, "svg"))
+    txt = _svg_text(F.fig_coupling_mi(c, tmp_path, "svg"))
     assert "no p-value" in txt and "p ≥" not in txt
 
 
@@ -230,7 +231,7 @@ def test_rendered_text_at_least_nine_pt(tmp_path, rng):
     try:
         F.fig_rate_by_hour(_features(rng), "UTC", tmp_path)
         F.fig_ap_exponent(_features(rng), tmp_path)
-        F.fig_comodulograms(_coupling(), tmp_path)
+        F.fig_coupling_mi(_coupling(), tmp_path)
         F.fig_night_forest(_estimates(), {"choice": "pooled"}, tmp_path)
         clip, _ = make_clip(rng, exponent=1.5, dur_s=20)
         F.fig_example_clip(clip, [], tmp_path)
@@ -252,3 +253,29 @@ def test_night_forest_labels_models_when_headline_row_lacks_ci(tmp_path):
     assert "[duration_gamma]" in txt
     assert "no CI" in txt and "primary_nb" in txt
     assert "aperiodic_gaussian" not in txt  # not a ratio: never on this axis, not "dropped"
+
+
+def _comod():
+    ph, am = np.arange(13, 31, 1.0), np.arange(30, 81, 2.0)
+    c = np.outer(np.linspace(0, 1, ph.size), np.linspace(1, 0, am.size))
+    return {("beta_lowgamma", 90.0): dict(phase_hz=ph, amp_hz=am, comod=c, n=np.ones_like(c), n_clips=7),
+            ("beta_lowgamma", 60.0): dict(phase_hz=ph[1:], amp_hz=am[:11], comod=c[1:, :11],
+                                          n=np.ones_like(c[1:, :11]), n_clips=3),
+            ("chan_80_100", 120.0): dict(phase_hz=np.arange(6, 26, 1.0), amp_hz=np.arange(80, 101, 2.0),
+                                         comod=np.full((20, 11), 0.2), n=np.ones((20, 11)), n_clips=2)}
+
+
+def test_comodulograms_faceted_by_mode_and_lowpass(tmp_path):
+    p = F.fig_comodulograms(_comod(), tmp_path, "svg")
+    assert p.stem == "comodulograms"
+    txt = _svg_text(p)
+    for title in ("beta_lowgamma, low-pass 60 Hz", "beta_lowgamma, low-pass 90 Hz",
+                  "chan_80_100, low-pass 120 Hz"):
+        assert title in txt
+    assert "Phase frequency (Hz)" in txt and "Amplitude frequency (Hz)" in txt
+    _assert_clean(p)
+
+
+def test_comodulograms_empty(tmp_path):
+    txt = _svg_text(F.fig_comodulograms({}, tmp_path, "svg"))
+    assert "No comodulograms" in txt

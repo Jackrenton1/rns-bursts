@@ -361,11 +361,13 @@ def test_e2e_validation_outputs(e2e):
 def test_e2e_run_outputs(e2e):
     out = e2e["out"]
     for name in ("features.parquet", "features.csv", "exclusions.csv", "audit.csv", "models.json",
-                 "models_sensitivity.json", "pretrigger.csv", "coupling.csv",
+                 "models_sensitivity.json", "pretrigger.csv", "coupling.csv", "coupling_comod.npz",
+                 "exclusions_sensitivity.csv",
                  "stats_estimates.csv", "stats_night_effects.csv"):
         assert (out / name).exists(), name
     figs = {p.stem for p in (out / "figures").iterdir()}
-    assert {"rate_by_hour", "night_forest", "ap_exponent", "coupling_summary"} <= figs
+    assert {"rate_by_hour", "night_forest", "ap_exponent", "coupling_mi_distribution",
+            "comodulograms"} <= figs
     assert any(f.startswith("example_clip") for f in figs)
     for stage in ("features", "exclusion", "stats", "coupling", "pretrigger", "figures", "run"):
         rec = json.loads((out / f"run_record_{stage}.json").read_text())

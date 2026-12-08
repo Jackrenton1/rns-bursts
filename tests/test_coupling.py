@@ -275,3 +275,91 @@ def test_selection_keyed_on_patient_and_clip_id(cfg, tmp_path):
     c["coupling"]["max_clips_per_patient"] = 1
     df = coupling_table(_ListSource(clips), c, tmp_path)
     assert sorted(zip(df["patient"], df["clip_id"])) == [("A", "c0"), ("B", "c2")]
+
+
+# ----------------------------------------------------------------- final review I6
+
+def test_phase_rows_below_f_low_dropped():
+    x = _noise(11)
+    m = np.zeros(x.size, bool)
+    res = local_pac(x, m, FS, "beta_lowgamma", n_surrogates=0, f_low=14, f_high=50)
+    assert res["status"] == "ok" and res["phase_band"] == (14, 30) and res["amp_band"] == (30, 50)
+    assert res["peak_phase_hz"] >= 14
+    res = local_pac(x, m, FS, "chan_80_100", n_surrogates=0, f_low=10, f_high=110)
+    assert res["phase_band"] == (10, 25) and res["amp_band"] == (80, 100)
+
+
+def test_amp_rows_above_f_high_dropped_in_every_mode():
+    x = _noise(12)
+    res = local_pac(x, np.zeros(x.size, bool), FS, "chan_80_100", n_surrogates=0, f_high=95)
+    assert res["amp_band"] == (80, 94)
+
+
+def test_fewer_than_two_phase_rows_is_gated():
+    x = _noise(13)
+    res = local_pac(x, np.zeros(x.size, bool), FS, "beta_lowgamma", n_surrogates=0, f_low=14,
+                    f_high=50, phase_step=12)  # grid 13, 25 -> only 25 is >= 14
+    assert res == {"mode": "off", "status": "gated", "gate_reason": "fewer_than_2_phase_rows_in_range"}
+
+
+def test_table_clips_phase_band_to_channel_f_low(cfg, tmp_path):
+    src = SyntheticSource(1, 2, seed=5, lowpass_hz=90, highpass_hz=12, dur_s=40, frac_long_episode=0.0)
+    df = coupling_table(src, _cfg(cfg), tmp_path)
+    assert (df["status"] == "ok").all() and (df["phase_band"] == "14-30").all()
+    assert (df["f_low"] == 14).all() and (df["f_high"] == 80).all() and (df["highpass_hz"] == 12).all()
+
+
+def test_cross_rows_record_both_channels_settings(cfg, tmp_path):
+    clip, _ = make_clip(np.random.default_rng(0), exponent=1.5, lowpass_hz=90, dur_s=40, n_channels=2)
+    clip.channels = [ChannelInfo("A", "thalamic", FilterSettings(90, 4)),
+                     ChannelInfo("B", "hippocampal", FilterSettings(60, 12))]
+    df = coupling_table(_Src(clip), _cfg(cfg), tmp_path).set_index("channel")
+    for col in ("highpass_hz", "f_low", "f_high", "phase_lowpass_hz", "phase_highpass_hz",
+                "amp_lowpass_hz", "amp_highpass_hz", "gate_reason"):
+        assert col in df.columns
+    ab, ba = df.loc["A→B"], df.loc["B→A"]
+    assert (ab.phase_lowpass_hz, ab.phase_highpass_hz, ab.amp_lowpass_hz, ab.amp_highpass_hz) == (90, 4, 60, 12)
+    assert (ba.phase_lowpass_hz, ba.phase_highpass_hz, ba.amp_lowpass_hz, ba.amp_highpass_hz) == (60, 12, 90, 4)
+    assert (ab.lowpass_hz, ab.highpass_hz, ab.f_low, ab.f_high) == (60, 12, 14, 50)
+    assert ab.phase_band == "14-30" and ab.amp_band == "30-50"
+    assert (df.loc["A", "f_low"], df.loc["A", "f_high"], df.loc["B", "f_low"]) == (6, 80, 14)
+
+
+def test_gate_reason_recorded(cfg, tmp_path):
+    clip, _ = make_clip(np.random.default_rng(0), exponent=1.5, lowpass_hz=90, dur_s=40, n_channels=3)
+    clip.channels = [ChannelInfo("A", "thalamic", FilterSettings(90, 4)),
+                     ChannelInfo("B", "hippocampal", FilterSettings(30, 4)),
+                     ChannelInfo("C", "other_cortical", FilterSettings(None, 4))]
+    df = coupling_table(_Src(clip), _cfg(cfg), tmp_path).set_index("channel")
+    assert df.loc["B", "gate_reason"] == "lowpass_below_60_hz"
+    assert df.loc["C", "gate_reason"] == "lowpass_unknown"
+    assert df.loc["A→B", "gate_reason"] == "channel_gated"
+    assert pd.isna(df.loc["A", "gate_reason"])
+
+
+def test_table_uses_only_the_kept_clip_set(cfg, tmp_path):
+    src = SyntheticSource(2, 4, seed=6, lowpass_hz=30, dur_s=40, frac_long_episode=0.0)
+    ids = [(c.patient, c.clip_id) for c in src.clips()]
+    keep = {ids[1], ids[6]}
+    df = coupling_table(src, _cfg(cfg), tmp_path, keep_clips=keep)
+    assert set(zip(df["patient"], df["clip_id"])) == keep
+
+
+def test_mean_comodulogram_saved_per_mode_and_lowpass(cfg, tmp_path, caplog):
+    from rnsbursts.coupling import load_comod
+
+    src = SyntheticSource(2, 2, seed=7, lowpass_hz=[90, 60], highpass_hz=[4, 12], dur_s=40,
+                          frac_long_episode=0.0, n_channels=1)
+    with caplog.at_level("INFO", logger="rnsbursts"):
+        df = coupling_table(src, _cfg(cfg), tmp_path)
+    comod = load_comod(tmp_path / "coupling_comod.npz")
+    assert set(comod) == {("beta_lowgamma", 90.0), ("beta_lowgamma", 60.0)}
+    c90, c60 = comod[("beta_lowgamma", 90.0)], comod[("beta_lowgamma", 60.0)]
+    assert c90["phase_hz"][0] == 13 and c90["amp_hz"][-1] == 80 and c90["n_clips"] == 2
+    assert c60["phase_hz"][0] == 14 and c60["amp_hz"][-1] == 50
+    assert c90["comod"].shape == (c90["phase_hz"].size, c90["amp_hz"].size)
+    rows = df[(df.kind == "local") & (df.lowpass_hz == 90)]
+    assert np.nanmean(c90["comod"]) == pytest.approx(rows["mi"].mean())
+    msgs = [r.getMessage() for r in caplog.records]
+    assert "coupling: clip 1 of 4" in msgs and "coupling: clip 4 of 4" in msgs
+    assert not any("SYN" in m for m in msgs)  # counts only, no keys or ids

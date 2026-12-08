@@ -156,3 +156,31 @@ def test_run_logs_periictal_drops_in_exclusions(tmp_path, adapters):
     assert n_pi > 0
     assert (ex["reason"] == "periictal").sum() == n_pi  # one channel: one beta row per clip
     assert (out / "exclusions_sensitivity.csv").exists() is False  # --no-sensitivity
+
+
+# ----------------------------------------------------------------------------- I6 (c)
+
+def test_run_passes_kept_clip_set_to_coupling(tmp_path, adapters, monkeypatch):
+    import rnsbursts.coupling as C
+
+    seen = {}
+    real = C.coupling_table
+
+    def spy(source, cfg, out_dir, keep_clips=None):
+        seen["keep"] = keep_clips
+        return real(source, {**cfg, "coupling": {**cfg["coupling"], "n_surrogates": 0,
+                                                 "max_clips_per_patient": 1}}, out_dir, keep_clips)
+
+    monkeypatch.setattr(C, "coupling_table", spy)
+    c, out = _gated(tmp_path)
+    rc = cli.main(["-q", "run", "--config", str(c), "--source", "fake", "--out", str(out),
+                   "--no-sensitivity"])
+    assert rc == 0
+    ex = pd.read_csv(out / "exclusions.csv")
+    dropped = set(zip(ex.loc[ex.reason.isin(["periictal", "outside_epoch_window"]), "patient"],
+                      ex.loc[ex.reason.isin(["periictal", "outside_epoch_window"]), "clip_id"]))
+    sched = {(cl.patient, cl.clip_id) for cl in FakeRealSource().clips() if cl.trigger == "scheduled"}
+    assert dropped and seen["keep"] & sched == sched - dropped  # coupling then takes scheduled only
+    coup = pd.read_csv(out / "coupling.csv")
+    assert set(zip(coup.patient, coup.clip_id)) <= seen["keep"]
+    assert {"comodulograms.png", "coupling_mi_distribution.png"} <= {p.name for p in (out / "figures").iterdir()}
