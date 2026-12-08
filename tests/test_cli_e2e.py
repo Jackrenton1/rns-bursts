@@ -372,7 +372,8 @@ def test_e2e_run_outputs(e2e):
         assert rec["config_hash"] == config_hash(load_config(e2e["cal"])) and rec["code_version"] == "0.1.0"
     audit = pd.read_csv(out / "audit.csv")
     assert len(audit) == 8 and {"kept_day", "kept_night", "flag_low_n", "flag_ratio",
-                                "seizure_source"} <= set(audit.columns)
+                                "seizure_source", "flag_no_seizures"} <= set(audit.columns)
+    assert (audit["seizure_source"] == "labels").all() and not audit["flag_no_seizures"].any()
     pre = pd.read_csv(out / "pretrigger.csv")
     assert len(pre) and set(pre["trigger"]) == {"long_episode"}
 
@@ -382,7 +383,7 @@ def test_e2e_models_json(e2e):
     m = json.loads((e2e["out"] / "models.json").read_text())
     assert m["engine"] in ("glmmTMB", "statsmodels_fallback")
     assert m["periictal"] == {"before_h": 2, "after_h": 6}
-    assert m["seizure_source"] == "labels"
+    assert m["seizure_source"] == {f"SYN{i:03d}": "labels" for i in range(8)}  # per patient
     fc = m["diagnostics"]["family_choice"]
     assert fc["family"] == "poisson"  # synthetic counts are equidispersed (spec 5.7 family rule)
     assert m["night_primary"][0]["fitted_model"] == "primary_poisson"

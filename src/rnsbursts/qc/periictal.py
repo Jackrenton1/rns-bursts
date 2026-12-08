@@ -1,6 +1,7 @@
 """Peri-ictal exclusion, programming epochs and the exclusion audit."""
 from __future__ import annotations
 
+import logging
 from typing import Literal
 
 import pandas as pd
@@ -8,26 +9,61 @@ import pandas as pd
 from rnsbursts.io.base import ClipSource
 from rnsbursts.timeofday import DAY_HOURS, TZ, is_night, to_local
 
+log = logging.getLogger("rnsbursts")
+
 
 def _utc(s: pd.Series) -> pd.Series:
     """Comparable instants: aware values to UTC, naive values read as UTC."""
     return pd.to_datetime(s, utc=True)
 
 
+SeizureSource = Literal["labels", "event_log", "stored_clips"]
+
+
 def seizure_times(source: ClipSource, clips: pd.DataFrame
-                  ) -> tuple[pd.DataFrame, Literal["labels", "event_log", "stored_clips"]]:
-    """Seizure times (``patient, time``), by priority: labels, event-log long episodes,
-    stored long-episode clips."""
+                  ) -> tuple[pd.DataFrame, dict[str, SeizureSource]]:
+    """Seizure times (``patient, time``) and the source used, chosen per patient.
+
+    Priority: clinician labels, then event-log long episodes, then stored long-episode clips. A
+    patient absent from a higher source (no row in the labels table; no row of any kind in the
+    event log) falls back to the next one, so partial label coverage never leaves the other
+    patients without seizure times. Patients are those of ``clips``. Returns ``(seizures,
+    {patient: source})``. Logs a warning (count only, no keys) when patients with a stored
+    long-episode clip end with zero seizure times (see the audit's ``flag_no_seizures``).
+    """
     labels = source.seizure_labels()
-    if labels is not None:
-        return labels[["patient", "time"]].reset_index(drop=True), "labels"
     events = source.events()
-    if events is not None:
-        ev = events[events["kind"] == "long_episode"]
-        return ev[["patient", "time"]].reset_index(drop=True), "event_log"
+    lab_p = set(labels["patient"]) if labels is not None else set()
+    ev_p = set(events["patient"]) if events is not None else set()
     le = clips[clips["trigger"] == "long_episode"]
-    return (le[["patient", "timestamp"]].rename(columns={"timestamp": "time"}).reset_index(drop=True),
-            "stored_clips")
+    parts, which = [], {}
+    for patient in pd.unique(clips["patient"]):
+        if patient in lab_p:
+            which[patient] = "labels"
+            parts.append(labels.loc[labels["patient"] == patient, ["patient", "time"]])
+        elif patient in ev_p:
+            which[patient] = "event_log"
+            ev = events[(events["patient"] == patient) & (events["kind"] == "long_episode")]
+            parts.append(ev[["patient", "time"]])
+        else:
+            which[patient] = "stored_clips"
+            parts.append(le.loc[le["patient"] == patient, ["patient", "timestamp"]]
+                         .rename(columns={"timestamp": "time"}))
+    parts = [x for x in parts if len(x)]
+    out = (pd.concat(parts, ignore_index=True) if parts
+           else pd.DataFrame(columns=["patient", "time"]))
+    missing = no_seizure_patients(clips, out)
+    if missing:
+        log.warning("%d patient(s) with stored long-episode clips have zero seizure times from "
+                    "their seizure source; peri-ictal exclusion removes nothing for them (see "
+                    "audit.csv flag_no_seizures and seizure_source)", len(missing))
+    return out, which
+
+
+def no_seizure_patients(clips: pd.DataFrame, seizures: pd.DataFrame) -> set:
+    """Patients with at least one stored long-episode clip but no seizure time."""
+    le = set(clips.loc[clips["trigger"] == "long_episode", "patient"])
+    return le - set(seizures["patient"])
 
 
 def periictal_keep(clips: pd.DataFrame, seizures: pd.DataFrame, before_h: float, after_h: float) -> pd.Series:

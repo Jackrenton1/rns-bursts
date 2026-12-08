@@ -33,7 +33,7 @@ import yaml
 from ._version import __version__
 from .bursts import calibration_table, channel_bursts, k_from_table, prepare_channel
 from .config import VALIDATED_METHOD, config_hash, detector_method, gate_config_hash, load_config
-from .io.base import ClipSource
+from .io.base import SIDE_TIME_COLUMNS, ClipSource, LocalisedSource, is_naive, localise
 from .io.synthetic import SyntheticSource
 from .runrecord import code_hash, write_run_record
 
@@ -326,6 +326,39 @@ def check_clip_ids(clips: pd.DataFrame, n_examples: int = 5) -> None:
                        f"e.g. {ex}")
 
 
+def check_timestamps(source: ClipSource, clips: pd.DataFrame
+                     ) -> tuple[ClipSource, pd.DataFrame, str | None]:
+    """Naive timestamps from a non-synthetic source (I5). Clip times and side-table times
+    (``events.time``, ``seizure_labels.time``, ``programming.start/end``) must be timezone-aware
+    unless the source declares ``naive_timestamp_tz``; then the source is wrapped so every naive
+    value is localised to that zone (not UTC). Returns ``(source, clips, declared zone)``; raises
+    CLIError naming the naive counts when the zone is not declared."""
+    tz = getattr(source, "naive_timestamp_tz", None)
+    counts = {"clip timestamp(s)": int(sum(is_naive(t) for t in clips["timestamp"]))}
+    for name, cols in SIDE_TIME_COLUMNS.items():
+        df = getattr(source, name)()
+        if df is None:
+            continue
+        for col in cols:
+            if col in df:
+                counts[f"{name}.{col} value(s)"] = int(sum(is_naive(v) for v in df[col]))
+    naive = {k: v for k, v in counts.items() if v}
+    if not naive:
+        return source, clips, tz
+    if tz is None:
+        raise CLIError("refusing to run: the source gives naive (zone-less) times ("
+                       + ", ".join(f"{v} {k}" for k, v in naive.items())
+                       + "); they are never assumed to be UTC. Declare the zone the export uses "
+                         "as the adapter's naive_timestamp_tz (e.g. 'America/New_York' for local "
+                         "wall-clock times, 'UTC'), or make its times timezone-aware")
+    try:
+        localised = clips.assign(timestamp=[localise(t, tz) for t in clips["timestamp"]])
+    except Exception as e:  # unknown zone name
+        raise CLIError(f"source naive_timestamp_tz {tz!r} is not a usable timezone: {e}") from e
+    log.info("localising naive source times to the declared zone %s", tz)
+    return LocalisedSource(source, tz), localised, tz
+
+
 def clip_table(source: ClipSource) -> pd.DataFrame:
     rows = [dict(patient=c.patient, clip_id=c.clip_id, timestamp=c.timestamp, trigger=c.trigger)
             for c in source.clips()]
@@ -348,7 +381,8 @@ def forest_estimates(result: dict) -> pd.DataFrame:
 
 
 def _exclusion(source, clips, cfg, before_h, after_h):
-    from .qc.periictal import exclusion_audit, periictal_keep, seizure_times, tag_epochs
+    from .qc.periictal import (exclusion_audit, no_seizure_patients, periictal_keep, seizure_times,
+                               tag_epochs)
     from .timeofday import time_design
 
     tz, dh = cfg["timezone"], tuple(cfg["day_hours"])
@@ -357,13 +391,45 @@ def _exclusion(source, clips, cfg, before_h, after_h):
     epochs = tag_epochs(clips, source.programming(), window_months=cfg["epochs"]["window_months"], tz=tz)
     audit = exclusion_audit(clips, keep, min_kept=cfg["audit"]["min_kept_scheduled"],
                             max_fold=cfg["audit"]["max_ratio_fold"], tz=tz, day_hours=dh)
-    audit["seizure_source"] = sz_source
+    audit["seizure_source"] = audit.index.map(sz_source)
+    audit["flag_no_seizures"] = audit.index.isin(list(no_seizure_patients(clips, seizures)))
     kept = epochs[keep.reindex(epochs.index).to_numpy()]
     td = cfg["time_design"]
     design = time_design(kept, tz=tz, day_hours=dh, min_distinct_hours=td["min_distinct_hours"],
                          min_clips_per_period=td["min_clips_per_period"])
     return dict(seizures=seizures, seizure_source=sz_source, keep=keep, epochs=epochs, audit=audit,
                 design=design)
+
+
+EXCLUSION_COLUMNS = ["patient", "clip_id", "channel", "reason"]
+
+
+def analysis_exclusions(features: pd.DataFrame, clips: pd.DataFrame, keep: pd.Series,
+                        epochs: pd.DataFrame) -> pd.DataFrame:
+    """Per-clip drops from the analysis set (scheduled clips) beyond channel QC, for
+    ``exclusions.csv`` (spec 5.3): ``periictal`` (inside the peri-ictal window) and
+    ``outside_epoch_window`` (outside the programming-epoch / 6-month window), both with channel
+    ``all``; ``rolloff_flag`` per clip x channel whose roll-off flag removes it from the models.
+    A clip can carry several reasons. Reason names match the model diagnostics' ``excluded``."""
+    sched = clips[clips["trigger"] == "scheduled"]
+    k = keep.reindex(sched.index).fillna(False).astype(bool)
+    rows = [sched.loc[~k, ["patient", "clip_id"]].assign(channel="all", reason="periictal"),
+            sched.loc[~sched.index.isin(epochs.index), ["patient", "clip_id"]]
+            .assign(channel="all", reason="outside_epoch_window")]
+    if len(features) and "rolloff_flag" in features:
+        f = features[(features["trigger"] == "scheduled")
+                     & features["rolloff_flag"].astype("boolean").fillna(False).astype(bool)]
+        rows.append(f[["patient", "clip_id", "channel"]].drop_duplicates().assign(reason="rolloff_flag"))
+    rows = [r for r in rows if len(r)]
+    if not rows:
+        return pd.DataFrame(columns=EXCLUSION_COLUMNS)
+    return pd.concat(rows, ignore_index=True)[EXCLUSION_COLUMNS]
+
+
+def _write_exclusions(path: Path, qc_drops: pd.DataFrame, analysis: pd.DataFrame) -> None:
+    parts = [d for d in (qc_drops, analysis) if len(d)]
+    (pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=EXCLUSION_COLUMNS)
+     ).to_csv(path, index=False)
 
 
 def _models(features, clips, ex, cfg, out_dir: Path, before_h, after_h) -> dict:
@@ -433,6 +499,9 @@ def cmd_run(args) -> int:
 
     clips = clip_table(source)
     check_clip_ids(clips)
+    naive_tz = None
+    if args.source != SYNTHETIC:
+        source, clips, naive_tz = check_timestamps(source, clips)
 
     log.info("features")
     features = build_feature_table(source, cfg, k, out)
@@ -440,6 +509,9 @@ def cmd_run(args) -> int:
     log.info("seizures, peri-ictal exclusion, epochs, audit")
     ex = _exclusion(source, clips, cfg, pi["before_h"], pi["after_h"])
     ex["audit"].to_csv(out / "audit.csv")
+    qc_drops = pd.read_csv(out / "exclusions.csv", dtype=str, keep_default_na=False)
+    _write_exclusions(out / "exclusions.csv", qc_drops,
+                      analysis_exclusions(features, clips, ex["keep"], ex["epochs"]))
     write_run_record(out, cfg, "exclusion", extra={
         "seizure_source": ex["seizure_source"], "n_seizures": len(ex["seizures"]),
         "periictal": {"before_h": pi["before_h"], "after_h": pi["after_h"]},
@@ -456,10 +528,12 @@ def cmd_run(args) -> int:
                  pi["sensitivity_before_h"], pi["sensitivity_after_h"])
         ex_s = _exclusion(source, clips, cfg, pi["sensitivity_before_h"], pi["sensitivity_after_h"])
         ex_s["audit"].to_csv(out / "audit_sensitivity.csv")
+        _write_exclusions(out / "exclusions_sensitivity.csv", qc_drops,
+                          analysis_exclusions(features, clips, ex_s["keep"], ex_s["epochs"]))
         sens = _models(features, clips, ex_s, cfg, out / "sensitivity",
                        pi["sensitivity_before_h"], pi["sensitivity_after_h"])
         _dump_json(out / "models_sensitivity.json", sens["summary"])
-        outputs += ["audit_sensitivity.csv", "models_sensitivity.json"]
+        outputs += ["audit_sensitivity.csv", "exclusions_sensitivity.csv", "models_sensitivity.json"]
 
     coupling = None
     if args.no_coupling:
@@ -493,7 +567,8 @@ def cmd_run(args) -> int:
     write_run_record(out, cfg, "figures", extra={"files": [str(p.relative_to(out)) for p in figs]})
 
     write_run_record(out, cfg, "run", extra={
-        "source": args.source, "source_options": options, "detector_method": detector_method(cfg),
+        "source": args.source, "source_options": options, "naive_timestamp_tz": naive_tz,
+        "detector_method": detector_method(cfg),
         "sensitivity": bool(args.sensitivity),
         "coupling": not args.no_coupling, "validation": validation, "outputs": outputs,
         "figures": [str(p.relative_to(out)) for p in figs]})

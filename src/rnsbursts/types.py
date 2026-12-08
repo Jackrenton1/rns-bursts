@@ -28,6 +28,10 @@ class Clip:
     patient: str
     clip_id: str
     timestamp: pd.Timestamp
+    """Clip start. Should be timezone-aware; the pipeline converts it to the configured local zone
+    before day/night assignment. A naive value is accepted only from a source that declares the
+    zone (``ClipSource.naive_timestamp_tz``; see ``rnsbursts.io.base``), or from the synthetic
+    source and direct library calls, where naive means UTC."""
     trigger: Literal["scheduled", "long_episode", "saturation", "magnet", "other"]
     fs: float
     data: np.ndarray  # (n_channels, n_samples), microvolts

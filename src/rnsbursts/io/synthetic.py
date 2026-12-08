@@ -197,6 +197,8 @@ class SyntheticSource:
     across ``n_days`` days and all clock hours.
     """
 
+    naive_timestamp_tz = None  # all synthetic times are timezone-aware
+
     def __init__(
         self,
         n_patients: int,

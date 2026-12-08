@@ -36,12 +36,53 @@ def test_seizure_source_priority():
     ev = pd.DataFrame(dict(patient=["P", "P"], time=pd.to_datetime(["2026-01-06", "2026-01-07"]).tz_localize(TZ),
                            kind=["long_episode", "other"]))
     s, src = seizure_times(_Src(labels=lab, events=ev), clips)
-    assert src == "labels" and len(s) == 1
+    assert src == {"P": "labels"} and len(s) == 1
     s, src = seizure_times(_Src(events=ev), clips)
-    assert src == "event_log" and len(s) == 1 and s.time.iloc[0] == ev.time.iloc[0]
+    assert src == {"P": "event_log"} and len(s) == 1 and s.time.iloc[0] == ev.time.iloc[0]
     s, src = seizure_times(_Src(), clips)
-    assert src == "stored_clips" and len(s) == 1 and s.time.iloc[0] == clips.timestamp.iloc[0]
+    assert src == {"P": "stored_clips"} and len(s) == 1 and s.time.iloc[0] == clips.timestamp.iloc[0]
     assert list(s.columns) == ["patient", "time"]
+
+
+def test_seizure_source_falls_back_per_patient():
+    """Labels cover only P, the event log only Q: R falls back to its stored long-episode clips."""
+    clips = pd.concat([
+        _clips("P", ["2026-01-01 03:00", "2026-01-02 04:00"]),
+        _clips("Q", ["2026-01-01 05:00", "2026-01-02 06:00"]),
+        _clips("R", ["2026-01-01 07:00", "2026-01-02 08:00"]),
+    ], ignore_index=True)
+    clips["trigger"] = ["long_episode", "scheduled"] * 3
+    lab = pd.DataFrame(dict(patient=["P"], time=pd.to_datetime(["2026-01-05"]).tz_localize(TZ)))
+    ev = pd.DataFrame(dict(patient=["Q", "Q"], time=pd.to_datetime(["2026-01-06", "2026-01-07"]).tz_localize(TZ),
+                           kind=["long_episode", "other"]))
+    s, src = seizure_times(_Src(labels=lab, events=ev), clips)
+    assert src == {"P": "labels", "Q": "event_log", "R": "stored_clips"}
+    by = s.groupby("patient")["time"].apply(list).to_dict()
+    assert by["P"] == [lab.time.iloc[0]] and by["Q"] == [ev.time.iloc[0]]
+    assert by["R"] == [clips.timestamp.iloc[4]]
+    assert list(s.columns) == ["patient", "time"]
+
+
+def test_warns_when_long_episode_patient_has_no_seizures(caplog):
+    """Q is in the event log (another kind only) and so takes it, but has a stored long-episode clip:
+    zero seizure times is suspicious and is warned about (count only, no keys)."""
+    clips = pd.concat([_clips("P", ["2026-01-01 03:00"]), _clips("Q", ["2026-01-01 05:00"])],
+                      ignore_index=True).assign(trigger="long_episode")
+    ev = pd.DataFrame(dict(patient=["P", "Q"], time=pd.to_datetime(["2026-01-06", "2026-01-07"]).tz_localize(TZ),
+                           kind=["long_episode", "other"]))
+    with caplog.at_level("WARNING", logger="rnsbursts"):
+        s, src = seizure_times(_Src(events=ev), clips)
+    assert src == {"P": "event_log", "Q": "event_log"} and set(s.patient) == {"P"}
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(msgs) == 1 and "1 patient(s)" in msgs[0] and "long-episode" in msgs[0]
+    assert "Q" not in msgs[0].replace("QC", "")
+
+
+def test_no_warning_when_long_episode_patients_have_seizures(caplog):
+    clips = _clips("P", ["2026-01-01 03:00"]).assign(trigger="long_episode")
+    with caplog.at_level("WARNING", logger="rnsbursts"):
+        seizure_times(_Src(), clips)
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
 
 
 def test_seizure_times_synthetic():
@@ -49,7 +90,7 @@ def test_seizure_times_synthetic():
     clips = pd.DataFrame([dict(patient=c.patient, clip_id=c.clip_id, timestamp=c.timestamp, trigger=c.trigger)
                           for c in src.clips()])
     s, which = seizure_times(src, clips)
-    assert which == "labels" and {"patient", "time"} <= set(s.columns)
+    assert which == {"SYN000": "labels", "SYN001": "labels"} and {"patient", "time"} <= set(s.columns)
 
 
 def test_periictal_window():
@@ -208,6 +249,6 @@ def test_stored_clips_seizure_drops_itself_and_neighbours():
     clips = _clips("P", stamps)
     clips.loc[2, "trigger"] = "long_episode"                   # the seizure clip, 12:00
     sz, which = seizure_times(_Src(), clips)
-    assert which == "stored_clips"
+    assert which == {"P": "stored_clips"}
     keep = periictal_keep(clips, sz, 2, 6)
     assert keep.tolist() == [True, False, False, False, True, True]
