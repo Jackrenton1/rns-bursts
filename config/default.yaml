@@ -17,6 +17,7 @@ morlet:
 welch:
   win_s: 2.0
   overlap: 0.5
+  window: hann
 aperiodic:
   mode: fixed
 bursts:
