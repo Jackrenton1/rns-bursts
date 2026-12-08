@@ -11,6 +11,9 @@ bands:
   beta_min_width_hz: 10
   gamma_cap_hz: 115
   low_gamma_narrow: [30, 50]
+bandwidth:
+  rolloff_ref_hi_hz: 25       # roll-off reference: aperiodic refit over (f_low, this), below any roll-off
+  rolloff_flag_hz: 45        # unknown low-pass + estimated roll-off below this -> rolloff_below_<f> QC flag
 morlet:
   n_cycles: 7
   freq_step_hz: 1

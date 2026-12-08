@@ -277,6 +277,8 @@ class ChannelTFR:
     power: np.ndarray | None = None
     invalid: np.ndarray | None = None
     ap_psd: np.ndarray | None = None
+    welch_freqs: np.ndarray | None = None  # the channel's own Welch spectrum (unmasked windows)
+    welch_psd: np.ndarray | None = None
 
 
 def prepare_channel(x: np.ndarray, fs: float, filters: FilterSettings, cfg: dict,
@@ -302,6 +304,7 @@ def prepare_channel(x: np.ndarray, fs: float, filters: FilterSettings, cfg: dict
     except ValueError:
         out.reason = "too_short"
         return out
+    out.welch_freqs, out.welch_psd = f[f > 0], psd[f > 0]  # drop DC (the 1/f fit is undefined there)
     out.fit = clip_aperiodic(f, psd, usable_range(filters, cfg), cfg)
     out.freqs = tfr_freqs(plan, cfg)
     out.power, out.invalid = clip_tfr(x, mask, fs, out.freqs, cfg)
