@@ -43,6 +43,9 @@ periictal:
   after_h: 6
   sensitivity_before_h: 1
   sensitivity_after_h: 1
+time_design:
+  min_distinct_hours: 4
+  min_clips_per_period: 5
 audit:
   min_kept_scheduled: 20
   max_ratio_fold: 2

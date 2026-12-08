@@ -3,11 +3,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-import numpy as np
 import pandas as pd
 
 from rnsbursts.io.base import ClipSource
-from rnsbursts.timeofday import is_night
+from rnsbursts.timeofday import DAY_HOURS, TZ, is_night, to_local
 
 
 def _utc(s: pd.Series) -> pd.Series:
@@ -51,63 +50,79 @@ def periictal_keep(clips: pd.DataFrame, seizures: pd.DataFrame, before_h: float,
     return keep
 
 
-def tag_epochs(clips: pd.DataFrame, programming: pd.DataFrame | None, window_months: int = 6) -> pd.DataFrame:
+def _fallback_months(out: pd.DataFrame, rows: pd.Index, window_months: int, tz: str) -> pd.Index:
+    """Calendar-month epochs for ``rows``; returns the index of rows inside each patient's
+    last ``window_months`` calendar months (month of the last clip and the N-1 before)."""
+    sub = out.loc[rows]
+    local = to_local(sub["timestamp"], tz)
+    out.loc[rows, "epoch"] = local.dt.strftime("%Y-%m")
+    per = local.dt.tz_localize(None).dt.to_period("M")
+    last = per.groupby(sub["patient"]).transform("max")
+    return rows[(per > last - window_months).to_numpy()]
+
+
+def tag_epochs(clips: pd.DataFrame, programming: pd.DataFrame | None, window_months: int = 6,
+               tz: str = TZ) -> pd.DataFrame:
     """Add ``epoch``, ``stim_freq_hz``, ``settings_unknown``.
 
-    With programming: each clip takes the epoch whose ``[start, end)`` contains it (clips in
-    no epoch get ``settings_unknown=True``). Without: epoch is the calendar month ("YYYY-MM"),
-    ``settings_unknown`` is True, and only each patient's last ``window_months`` calendar months
-    (the month of the last clip and the ``window_months - 1`` before it) are kept.
+    Patients with programming rows: each clip takes the epoch whose ``[start, end)`` contains
+    it (``end`` NaT = open-ended); clips in no epoch get epoch "unprogrammed" and
+    ``settings_unknown=True``. Patients without programming rows (or no table at all): epoch is
+    the local calendar month ("YYYY-MM"), ``settings_unknown`` True, and only the patient's last
+    ``window_months`` calendar months are kept. ``clips`` must have a unique index.
     """
     out = clips.copy()
     out["epoch"] = pd.Series(pd.NA, index=out.index, dtype=object)
-    out["stim_freq_hz"] = np.nan
+    out["stim_freq_hz"] = float("nan")
     out["settings_unknown"] = True
-    if programming is None:
-        if len(out) == 0:
-            return out
-        month = out["timestamp"].dt.strftime("%Y-%m")
-        per = out["timestamp"].dt.tz_localize(None).dt.to_period("M") \
-            if out["timestamp"].dt.tz is not None else out["timestamp"].dt.to_period("M")
-        last = per.groupby(out["patient"]).transform("max")
-        keep = per > last - window_months
-        out["epoch"] = month
-        return out[keep].copy()
-    ts = _utc(out["timestamp"])
-    prog_t0, prog_t1 = _utc(programming["start"]), _utc(programming["end"])
-    for i in programming.index:
-        m = (out["patient"] == programming.at[i, "patient"]) & (ts >= prog_t0[i]) & (ts < prog_t1[i])
-        out.loc[m, "epoch"] = programming.at[i, "epoch"]
-        out.loc[m, "stim_freq_hz"] = programming.at[i, "stim_freq_hz"]
-        out.loc[m, "settings_unknown"] = False
-    return out
+    if len(out) == 0:
+        return out
+    has_rows = out["patient"].isin(set(programming["patient"])) if programming is not None \
+        else pd.Series(False, index=out.index)
+    keep = pd.Series(True, index=out.index)
+    fb = out.index[~has_rows.to_numpy()]
+    if len(fb):
+        keep.loc[fb] = False
+        keep.loc[_fallback_months(out, fb, window_months, tz)] = True
+    if programming is not None:
+        ts = pd.to_datetime(out["timestamp"], utc=True)
+        out.loc[has_rows, "epoch"] = "unprogrammed"
+        for i in programming.index:
+            t0, t1 = pd.to_datetime(programming.at[i, "start"], utc=True), pd.to_datetime(programming.at[i, "end"], utc=True)
+            m = (out["patient"] == programming.at[i, "patient"])
+            if not pd.isna(t0):
+                m &= ts >= t0
+            if not pd.isna(t1):
+                m &= ts < t1
+            out.loc[m, "epoch"] = programming.at[i, "epoch"]
+            out.loc[m, "stim_freq_hz"] = programming.at[i, "stim_freq_hz"]
+            out.loc[m, "settings_unknown"] = False
+    return out[keep].copy()
 
 
-def exclusion_audit(clips: pd.DataFrame, keep: pd.Series, min_kept: int = 20, max_fold: float = 2.0) -> pd.DataFrame:
-    """Per patient counts of scheduled clips stored and kept, by day/night, with flags.
+def exclusion_audit(clips: pd.DataFrame, keep: pd.Series, min_kept: int = 20, max_fold: float = 2.0,
+                    tz: str = TZ, day_hours: tuple[int, int] = DAY_HOURS) -> pd.DataFrame:
+    """Per patient counts of scheduled clips stored and kept, by local day/night, with flags.
 
-    ``flag_low_n``: kept scheduled < ``min_kept``. ``flag_ratio``: kept day:night differs from
-    stored day:night by more than ``max_fold`` in either direction, or a period with stored
-    clips is left with none (when both periods have stored clips).
+    ``flag_low_n``: kept scheduled < ``min_kept``. ``flag_ratio``: a period with stored clips
+    has none kept, or (when both periods have stored and kept clips) kept day:night differs from
+    stored day:night by more than ``max_fold`` in either direction. A period with no stored
+    clips is not compared.
     """
     s = clips[clips["trigger"] == "scheduled"].copy()
-    s["night"] = is_night(s["timestamp"])
+    s["night"] = is_night(s["timestamp"], tz, day_hours)
     s["kept"] = keep.reindex(s.index).fillna(False).astype(bool)
     rows = {}
     for patient in clips["patient"].unique():
         g = s[s["patient"] == patient]
         sd, sn = int((~g["night"]).sum()), int(g["night"].sum())
         kd, kn = int((~g["night"] & g["kept"]).sum()), int((g["night"] & g["kept"]).sum())
-        if sd > 0 and sn > 0:
-            if kd == 0 or kn == 0:
-                ratio_flag = True
-            else:
-                fold = (kd / kn) / (sd / sn)
-                ratio_flag = bool(fold > max_fold or fold < 1.0 / max_fold)
-        else:
-            ratio_flag = False
+        flag = (sd > 0 and kd == 0) or (sn > 0 and kn == 0)
+        if not flag and sd > 0 and sn > 0:
+            fold = (kd / kn) / (sd / sn)
+            flag = bool(fold > max_fold or fold < 1.0 / max_fold)
         rows[patient] = dict(stored_day=sd, stored_night=sn, kept_day=kd, kept_night=kn,
-                             flag_low_n=bool(kd + kn < min_kept), flag_ratio=ratio_flag)
+                             flag_low_n=bool(kd + kn < min_kept), flag_ratio=bool(flag))
     df = pd.DataFrame.from_dict(rows, orient="index",
                                 columns=["stored_day", "stored_night", "kept_day", "kept_night",
                                          "flag_low_n", "flag_ratio"])

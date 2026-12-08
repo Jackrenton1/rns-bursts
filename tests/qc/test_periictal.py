@@ -120,7 +120,7 @@ def test_no_programming_keeps_last_six_months():
     assert out.timestamp.max() == clips.timestamp.max()
     assert set(out.epoch) <= {"2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01"}
     assert out.stim_freq_hz.isna().all()
-    other = tag_epochs(pd.concat([clips, _clips("Q", ["2025-01-01", "2025-02-01"])]), None, 6)
+    other = tag_epochs(pd.concat([clips, _clips("Q", ["2025-01-01", "2025-02-01"])], ignore_index=True), None, 6)
     assert (other.patient == "Q").sum() == 2     # per-patient windows
 
 
@@ -135,3 +135,79 @@ def test_programming_epochs_assigned():
     assert out.stim_freq_hz.tolist()[:2] == [100.0, 200.0]
     assert out.settings_unknown.tolist() == [False, False, True]
     assert len(out) == 3
+
+
+def test_programming_missing_patient_falls_back():
+    stamps = pd.date_range("2025-06-15", "2026-01-15", freq="15D")
+    a = _clips("A", stamps)
+    b = _clips("B", ["2026-01-05 10:00", "2026-02-05 10:00", "2026-05-05 10:00"])
+    prog = pd.DataFrame(dict(patient=["B", "B"],
+                             start=pd.to_datetime(["2026-01-01", "2026-02-01"]).tz_localize(TZ),
+                             end=pd.to_datetime(["2026-02-01", pd.NaT]).tz_localize(TZ),
+                             epoch=["E1", "E2"], stim_freq_hz=[100.0, 200.0]))
+    out = tag_epochs(pd.concat([a, b], ignore_index=True), prog, window_months=6)
+    oa, ob = out[out.patient == "A"], out[out.patient == "B"]
+    assert oa.settings_unknown.all() and oa.timestamp.min() >= pd.Timestamp("2025-08-01", tz=TZ)
+    assert set(oa.epoch) <= {"2025-08", "2025-09", "2025-10", "2025-11", "2025-12", "2026-01"}
+    assert len(ob) == 3                                        # programmed patient not windowed
+    assert ob.epoch.tolist() == ["E1", "E2", "E2"]             # NaT end = open-ended
+    assert ob.settings_unknown.tolist() == [False, False, False]
+
+
+def test_programming_gap_is_unprogrammed():
+    clips = _clips("P", ["2026-01-05 10:00", "2026-03-05 10:00"])
+    prog = pd.DataFrame(dict(patient=["P"], start=pd.to_datetime(["2026-01-01"]).tz_localize(TZ),
+                             end=pd.to_datetime(["2026-02-01"]).tz_localize(TZ),
+                             epoch=["E1"], stim_freq_hz=[100.0]))
+    out = tag_epochs(clips, prog)
+    assert out.epoch.tolist() == ["E1", "unprogrammed"]
+    assert out.settings_unknown.tolist() == [False, True]
+
+
+def test_audit_zero_kept_period():
+    # stored both sides, one side fully removed -> flagged
+    clips = _audit_frame(10, 10)
+    keep = pd.Series(False, index=clips.index)
+    keep.iloc[:10] = True
+    assert exclusion_audit(clips, keep).loc["P"].flag_ratio
+    # one-sided stored (no night clips), all removed -> flagged
+    clips = _audit_frame(10, 0)
+    assert exclusion_audit(clips, pd.Series(False, index=clips.index)).loc["P"].flag_ratio
+    # one-sided stored, all kept: nothing to compare -> not flagged
+    clips = _audit_frame(10, 0)
+    assert not exclusion_audit(clips, pd.Series(True, index=clips.index)).loc["P"].flag_ratio
+    # zero stored night, kept day partial: not flagged
+    keep = pd.Series(False, index=clips.index)
+    keep.iloc[:5] = True
+    assert not exclusion_audit(clips, keep).loc["P"].flag_ratio
+
+
+def test_audit_timezone_and_day_hours():
+    # naive UTC 12:00-13:00 = 07:00-08:00 EST -> day; UTC-hour bucketing would say day too, so use 02:00 UTC = 21:00 night
+    stamps = pd.to_datetime(["2026-01-01 12:00"] * 3 + ["2026-01-02 02:00"] * 3)
+    clips = pd.DataFrame(dict(patient="P", clip_id=range(6), timestamp=stamps, trigger="scheduled"))
+    r = exclusion_audit(clips, pd.Series(True, index=clips.index)).loc["P"]
+    assert (r.stored_day, r.stored_night) == (3, 3)
+    r = exclusion_audit(clips, pd.Series(True, index=clips.index), day_hours=(8, 19)).loc["P"]
+    assert (r.stored_day, r.stored_night) == (0, 6)            # 07:00 local now night
+
+
+def test_audit_multi_patient():
+    a, b = _audit_frame(30, 30, "A"), _audit_frame(8, 8, "B")
+    clips = pd.concat([a, b], ignore_index=True)
+    keep = pd.Series(True, index=clips.index)
+    r = exclusion_audit(clips, keep)
+    assert list(r.index) == ["A", "B"]
+    assert not r.loc["A"].flag_low_n and r.loc["B"].flag_low_n
+    assert r.loc["A"].stored_day == 30 and r.loc["B"].kept_night == 8
+
+
+def test_stored_clips_seizure_drops_itself_and_neighbours():
+    stamps = ["2026-01-10 09:00", "2026-01-10 11:00", "2026-01-10 12:00", "2026-01-10 17:00",
+              "2026-01-10 19:00", "2026-01-12 12:00"]
+    clips = _clips("P", stamps)
+    clips.loc[2, "trigger"] = "long_episode"                   # the seizure clip, 12:00
+    sz, which = seizure_times(_Src(), clips)
+    assert which == "stored_clips"
+    keep = periictal_keep(clips, sz, 2, 6)
+    assert keep.tolist() == [True, False, False, False, True, True]
