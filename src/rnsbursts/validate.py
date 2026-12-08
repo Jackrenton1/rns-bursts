@@ -12,9 +12,9 @@ Rows (controller rulings after the first acceptance run):
   smallest p.
 * ``detection_floor`` - A90: the smallest multiple m of k_beta (m in 1.0..4.0 by 0.5) at which,
   for every exponent, ``sensitivity`` (matched / planted) >= 0.90 and
-  ``|false_corrected_ratio - 1|`` <= 0.10, where
-  ``false_corrected_ratio = (all detections - false_rate x valid_s) / planted`` and the false rate
-  is that run's pure-noise beta rate at k_beta for the same exponent and filter setting.
+  ``|false_corrected_ratio - 1|`` <= 0.10, where ``false_corrected_ratio = (detections on the
+  clips - detections on their burst-free twins) / planted`` (paired correction: each twin has
+  bit-identical background noise, see ``recovery_clip_pair``), summed per exponent.
   Threshold A90 <= 4.0; not found = fail (value inf).
 * ``onset_error`` - at m = A90, max over exponents of the median |onset error| <= 0.050 s.
 * ``stim_coverage_125/200``, ``coupling_gate``, ``bandwidth_rules`` - Task 3/4 rules.
@@ -27,6 +27,8 @@ length; a detection matches when it overlaps >= 50% of that span and its peak li
 (one-to-one, largest overlap first); onset error = detected onset - (start + T/4).
 """
 from __future__ import annotations
+
+import copy
 
 import numpy as np
 import pandas as pd
@@ -92,44 +94,70 @@ def _plant(rng, n_bursts, dur_s, fband=(15.0, 25.0), cycles=(4.0, 8.0), amp_rati
     return sorted(out, key=lambda b: b.onset_s)
 
 
+def recovery_clip_pair(seed: int, exponent: float, j: int, amp_ratio: float, n_bursts: int = 5,
+                       lowpass_hz: float = 90, highpass_hz: float = 4, dur_s: float = 90.0,
+                       fs: float = 250.0):
+    """``(clip, twin, planted)`` for recovery clip j: ``twin`` is the burst-free twin.
+
+    Both use ``default_rng([seed, 1, round(10*exponent), j])``; the burst layout is drawn first,
+    then the generator state is copied, so ``make_clip`` draws bit-identical background noise
+    for both (it draws the background before the burst phases). Only the planted bursts differ;
+    the device filters are linear, so ``clip - twin`` is exactly the filtered burst signal.
+    The layout and noise do not depend on ``amp_ratio``.
+    """
+    rng = np.random.default_rng([seed, 1, int(round(10 * exponent)), j])
+    planted = _plant(rng, n_bursts, dur_s, amp_ratio=amp_ratio)
+    rng_twin = copy.deepcopy(rng)
+    kw = dict(exponent=exponent, lowpass_hz=lowpass_hz, highpass_hz=highpass_hz, dur_s=dur_s,
+              n_channels=1, fs=fs)
+    clip, _ = make_clip(rng, bursts=planted, **kw)
+    twin, _ = make_clip(rng_twin, bursts=(), **kw)
+    return clip, twin, planted
+
+
+def _beta_detections(x, fs, filt, cfg, k):
+    prep = prepare_channel(x, fs, filt, cfg, bands=("beta",))
+    if prep.reason is not None:
+        raise RuntimeError(f"recovery clip dropped by QC: {prep.reason}")
+    band = prep.bands["beta"]
+    dets = detect_bursts(prep.power, prep.freqs, prep.ap_psd, prep.invalid, fs, band, k,
+                         cfg["bursts"]["min_cycles"], "CH1", "beta")
+    return dets, _valid_seconds(prep.invalid, prep.freqs, band, fs)
+
+
 def recovery_trials(cfg: dict, k: float, amp_ratio: float, seed: int = 0, n_clips: int = 40,
                     exponents=CAL_EXPONENTS, n_bursts: int = 5, lowpass_hz: float = 90,
                     highpass_hz: float = 4, dur_s: float = 90.0,
-                    false_rates: dict[float, float] | None = None,
-                    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+                    twin_cache: dict | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Planted-burst recovery at one amplitude with the beta threshold ``k`` (module docstring).
 
-    Returns ``(summary, per_burst)``. ``summary``: one row per exponent with ``planted,
-    detected, matched, extra, valid_s, ratio (= detected / planted), sensitivity
-    (= matched / planted), false_rate_per_s, expected_false, false_corrected_ratio,
-    median_abs_onset_err_s``; the last three are NaN unless ``false_rates`` ({exponent: pure-noise
-    beta rate per valid second at this k and filter setting}) is given. ``per_burst``: one row
-    per planted burst with ``matched`` and ``onset_err_s`` / ``offset_err_s`` (detection minus
-    the half-amplitude reference points; NaN when unmatched).
-    Clip j uses ``default_rng([seed, 1, round(10*exponent), j])``: noise and burst layout do not
-    depend on ``amp_ratio``, so a sensitivity curve is paired across amplitudes.
+    Every clip is paired with its burst-free twin (``recovery_clip_pair``) run through the same
+    detection. Returns ``(summary, per_burst)``. ``summary``: one row per exponent with
+    ``planted, detected, twin_detected, matched, extra, valid_s, ratio (= detected / planted),
+    sensitivity (= matched / planted), false_corrected_ratio (= (detected - twin_detected) /
+    planted), median_abs_onset_err_s``. ``per_burst``: one row per planted burst with
+    ``matched`` and ``onset_err_s`` / ``offset_err_s`` (detection minus the half-amplitude
+    reference points; NaN when unmatched). ``twin_cache`` (dict) shares twin detection counts
+    across amplitudes (the twins do not depend on ``amp_ratio``).
     """
     fs = float(cfg["fs"])
     beta = tuple(cfg["bands"]["beta"])
     filt = FilterSettings(lowpass_hz, highpass_hz)
-    mc = cfg["bursts"]["min_cycles"]
+    cache = {} if twin_cache is None else twin_cache
     per, summ = [], []
     for expo in exponents:
-        planted_n = detected_n = matched_n = 0
+        planted_n = detected_n = matched_n = twin_n = 0
         valid_s = 0.0
         errs = []
         for j in range(n_clips):
-            rng = np.random.default_rng([seed, 1, int(round(10 * expo)), j])
-            planted = _plant(rng, n_bursts, dur_s, amp_ratio=amp_ratio)
-            clip, _ = make_clip(rng, exponent=expo, bursts=planted, lowpass_hz=lowpass_hz,
-                                highpass_hz=highpass_hz, dur_s=dur_s, n_channels=1, fs=fs)
-            prep = prepare_channel(clip.data[0], fs, filt, cfg, bands=("beta",))
-            if prep.reason is not None:
-                raise RuntimeError(f"recovery clip dropped by QC: {prep.reason}")
-            band = prep.bands["beta"]
-            dets = detect_bursts(prep.power, prep.freqs, prep.ap_psd, prep.invalid, fs, band, k,
-                                 mc, "CH1", "beta")
-            valid_s += _valid_seconds(prep.invalid, prep.freqs, band, fs)
+            clip, twin, planted = recovery_clip_pair(seed, expo, j, amp_ratio, n_bursts,
+                                                     lowpass_hz, highpass_hz, dur_s, fs)
+            dets, vs = _beta_detections(clip.data[0], fs, filt, cfg, k)
+            key = (seed, float(expo), j, n_bursts, lowpass_hz, highpass_hz, dur_s, float(k))
+            if key not in cache:
+                cache[key] = len(_beta_detections(twin.data[0], fs, filt, cfg, k)[0])
+            twin_n += cache[key]
+            valid_s += vs
             m = match_bursts(dets, planted, beta)
             planted_n += len(planted)
             detected_n += len(dets)
@@ -147,28 +175,24 @@ def recovery_trials(cfg: dict, k: float, amp_ratio: float, seed: int = 0, n_clip
                     offset_err_s=(d.offset_s - r1) if d else np.nan,
                     det_peak_freq_hz=d.peak_freq_hz if d else np.nan,
                 ))
-        fr = np.nan if false_rates is None else float(false_rates[float(expo)])
-        exp_false = fr * valid_s
         summ.append(dict(
             exponent=float(expo), amp_ratio=amp_ratio, planted=planted_n, detected=detected_n,
-            matched=matched_n, extra=detected_n - matched_n, valid_s=valid_s,
-            ratio=detected_n / planted_n, sensitivity=matched_n / planted_n,
-            false_rate_per_s=fr, expected_false=exp_false,
-            false_corrected_ratio=(detected_n - exp_false) / planted_n,
+            twin_detected=twin_n, matched=matched_n, extra=detected_n - matched_n,
+            valid_s=valid_s, ratio=detected_n / planted_n, sensitivity=matched_n / planted_n,
+            false_corrected_ratio=(detected_n - twin_n) / planted_n,
             median_abs_onset_err_s=float(np.median(np.abs(errs))) if errs else np.nan,
         ))
     return pd.DataFrame(summ), pd.DataFrame(per)
 
 
 def sensitivity_curve(cfg: dict, k: float, seed: int = 0, n_clips: int = 40,
-                      mults=SENSITIVITY_MULTS, false_rates: dict[float, float] | None = None,
-                      ) -> tuple[pd.DataFrame, pd.DataFrame]:
+                      mults=SENSITIVITY_MULTS) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Recovery vs amp_ratio = m x k (beta k) for m in ``mults``; ``(curve, per_burst)``,
-    both with an ``amp_mult`` column."""
-    parts, bursts = [], []
+    both with an ``amp_mult`` column. Twin detections are computed once and shared."""
+    parts, bursts, cache = [], [], {}
     for m in mults:
         s, b = recovery_trials(cfg, k, amp_ratio=m * k, seed=seed, n_clips=n_clips,
-                               false_rates=false_rates)
+                               twin_cache=cache)
         s.insert(1, "amp_mult", m)
         b.insert(1, "amp_mult", m)
         parts.append(s)
@@ -289,9 +313,7 @@ def run_acceptance(cfg: dict, k: dict[str, float], seed: int = 0, n_clips_per_co
                  f"expected ({w.rate_per_s:.4f}/s); max rate {fr.rate_per_s.max():.4f}/s")]
 
     kb = k["beta"]
-    beta90 = fr[(fr.band == "beta") & (fr.lowpass_hz == 90) & (fr.highpass_hz == 4)]
-    rates = dict(zip(beta90.exponent.astype(float), beta90.rate_per_s))
-    curve, bursts = sensitivity_curve(cfg, kb, seed=seed, n_clips=n_recovery_clips, false_rates=rates)
+    curve, bursts = sensitivity_curve(cfg, kb, seed=seed, n_clips=n_recovery_clips)
     a90 = detection_floor(curve)
     at = curve[curve.amp_mult == a90]
     rows.append(_row("detection_floor", a90, FLOOR_MAX_MULT, "<=",

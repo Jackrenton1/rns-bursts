@@ -6,8 +6,8 @@ import rnsbursts.validate as validate
 from rnsbursts.io.synthetic import PlantedBurst
 from rnsbursts.types import Burst, FilterSettings
 from rnsbursts.validate import (
-    detection_floor, false_rate_pvalues, gate_rows, match_bursts, recovery_trials, reference_span,
-    stim_rows,
+    detection_floor, false_rate_pvalues, gate_rows, match_bursts, recovery_clip_pair,
+    recovery_trials, reference_span, stim_rows,
 )
 
 REQUIRED = {"false_rate", "detection_floor", "onset_error", "stim_coverage_125",
@@ -53,13 +53,48 @@ def test_false_rate_pvalues():
     assert p[0] > 0.4 and p[1] < 0.01 and p[2] == 1.0
 
 
-def test_false_corrected_ratio_uses_given_rate(cfg):
-    s, _ = recovery_trials(cfg, 6.0, 12.0, seed=3, n_clips=2, exponents=(1.5,),
-                           false_rates={1.5: 0.02})
+def test_twin_background_bit_identical():
+    """clip - twin is exactly the device-filtered planted-burst signal: no background left."""
+    import copy
+    import scipy.signal
+    from rnsbursts.io import synthetic as syn
+    from rnsbursts.validate import _plant
+
+    seed, expo, j, amp, fs, dur = 3, 1.5, 0, 12.0, 250.0, 90.0
+    clip, twin, planted = recovery_clip_pair(seed, expo, j, amp)
+    x, y = clip.data[0], twin.data[0]
+    # causal device filters: before the first burst the two are bit-identical
+    i_first = int(round(planted[0].onset_s * fs))
+    assert i_first > 250 and np.array_equal(x[:i_first], y[:i_first])
+    assert not np.array_equal(x, y)
+    # rebuild the filtered burst signal exactly as make_clip does (phases follow the background)
+    rng = np.random.default_rng([seed, 1, int(round(10 * expo)), j])
+    _plant(rng, 5, dur, amp_ratio=amp)
+    syn.make_clip(rng, exponent=expo, n_channels=1, dur_s=dur)   # consumes the background draws
+    warm = int(round(syn._WARMUP_S * fs))
+    b = np.zeros(int(round(dur * fs)) + warm)
+    for p in planted:
+        m = int(round(p.n_cycles / p.freq_hz * fs))
+        i0 = warm + int(round(p.onset_s * fs))
+        amp_uv = np.sqrt(p.amp_ratio * syn._band_power(expo, p.freq_hz - 2, p.freq_hz + 2) * 16 / 3)
+        t = np.arange(m) / fs
+        b[i0:i0 + m] += amp_uv * np.hanning(m) * np.sin(2 * np.pi * p.freq_hz * t + rng.uniform(0, 2 * np.pi))
+    for kind, fc in (("highpass", 4), ("lowpass", 90)):
+        b = scipy.signal.sosfilt(scipy.signal.butter(2, fc, btype=kind, fs=fs, output="sos"), b)
+    b = b[warm:]
+    assert np.allclose(x - b, y, rtol=0, atol=1e-9 * np.abs(x).max())
+
+
+def test_false_corrected_ratio_is_paired_twin_difference(cfg):
+    s, per = recovery_trials(cfg, 5.5, 22.0, seed=3, n_clips=2, exponents=(1.5,))
     r = s.iloc[0]
-    assert r.expected_false == pytest.approx(0.02 * r.valid_s)
-    assert r.false_corrected_ratio == pytest.approx((r.detected - 0.02 * r.valid_s) / r.planted)
+    assert r.false_corrected_ratio == pytest.approx((r.detected - r.twin_detected) / r.planted)
     assert r.sensitivity == pytest.approx(r.matched / r.planted) and 170 < r.valid_s < 180
+    # twins with no planted bursts at all: corrected ratio would be 0 at amp ~0 and twin counts
+    # do not depend on the amplitude
+    s0, _ = recovery_trials(cfg, 5.5, 1e-9, seed=3, n_clips=2, exponents=(1.5,))
+    assert s0.iloc[0].twin_detected == r.twin_detected
+    assert s0.iloc[0].detected == s0.iloc[0].twin_detected
 
 
 def test_gate_rows_pass_with_real_rules(cfg):
@@ -109,8 +144,9 @@ def test_acceptance_sensitivity_curve(acceptance, calibration):
     assert isinstance(curve, pd.DataFrame)
     assert np.isclose(curve.amp_ratio.min(), k["beta"]) and np.isclose(curve.amp_ratio.max(), 4 * k["beta"])
     assert set(curve.exponent) == {1.0, 1.5, 2.0, 2.5}
-    assert {"planted", "detected", "matched", "sensitivity", "false_corrected_ratio",
-            "valid_s", "expected_false"} <= set(curve.columns)
-    assert curve.false_rate_per_s.notna().all()
+    assert {"planted", "detected", "twin_detected", "matched", "sensitivity",
+            "false_corrected_ratio", "valid_s"} <= set(curve.columns)
+    # paired twins: one twin count per exponent, identical at every amplitude
+    assert (curve.groupby("exponent").twin_detected.nunique() == 1).all()
     by_amp = curve.groupby("amp_ratio").sensitivity.mean()
     assert by_amp.iloc[-1] >= by_amp.iloc[0]
