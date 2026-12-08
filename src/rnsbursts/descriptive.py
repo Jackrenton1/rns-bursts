@@ -43,3 +43,39 @@ def pretrigger_summary(source: ClipSource, cfg: dict, k: float | dict[str, float
             row[f"{m}_q75"] = float(v.quantile(0.75)) if len(v) else float("nan")
         rows.append(row)
     return pd.DataFrame(rows, columns=_columns())
+
+
+DAYNIGHT_METRICS = ["amp_rel_mean", "ap_exponent"]
+_DN_KEYS = ["patient", "band", "period"]
+DAYNIGHT_COLUMNS = _DN_KEYS + ["n_clips", "n_rows"] + [
+    f"{m}_{s}" for m in DAYNIGHT_METRICS for s in ("median", "q25", "q75")]
+
+
+def daynight_summary(features: pd.DataFrame,
+                     keep_clips: set[tuple[str, str]] | None = None) -> pd.DataFrame:
+    """Per patient x band x period (``day`` / ``night``) summary of ``amp_rel_mean`` (mean burst
+    peak power over the aperiodic fit) and ``ap_exponent`` on scheduled clips (only those in
+    ``keep_clips``, ``(patient, clip_id)`` pairs, when given: the analysis set).
+
+    Descriptive only, no inference. It is the check behind the night-effect interpretation:
+    detected-rate ratios are attenuated towards 1 (conservative) only if the burst amplitude
+    distribution and the false-burst floor are the same by day and by night; a day/night shift in
+    amplitude or in the aperiodic exponent breaks that. ``n_clips`` = distinct clips, ``n_rows``
+    = clip x channel rows; quantiles skip NaN (``amp_rel_mean`` is NaN without bursts).
+    """
+    f = features[features["trigger"] == "scheduled"] if len(features) else features
+    if keep_clips is not None and len(f):
+        f = f[[(p, c) in keep_clips for p, c in zip(f["patient"], f["clip_id"])]]
+    if not len(f):
+        return pd.DataFrame(columns=DAYNIGHT_COLUMNS)
+    f = f.assign(period=f["night"].astype(bool).map({True: "night", False: "day"}))
+    rows = []
+    for key, g in f.groupby(_DN_KEYS, sort=True):
+        row = dict(zip(_DN_KEYS, key), n_clips=int(g["clip_id"].nunique()), n_rows=len(g))
+        for m in DAYNIGHT_METRICS:
+            v = g[m].dropna()
+            row[f"{m}_median"] = float(v.median()) if len(v) else float("nan")
+            row[f"{m}_q25"] = float(v.quantile(0.25)) if len(v) else float("nan")
+            row[f"{m}_q75"] = float(v.quantile(0.75)) if len(v) else float("nan")
+        rows.append(row)
+    return pd.DataFrame(rows, columns=DAYNIGHT_COLUMNS)

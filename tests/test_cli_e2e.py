@@ -362,7 +362,7 @@ def test_e2e_run_outputs(e2e):
     out = e2e["out"]
     for name in ("features.parquet", "features.csv", "exclusions.csv", "audit.csv", "models.json",
                  "models_sensitivity.json", "pretrigger.csv", "coupling.csv", "coupling_comod.npz",
-                 "exclusions_sensitivity.csv",
+                 "exclusions_sensitivity.csv", "daynight_summary.csv",
                  "stats_estimates.csv", "stats_night_effects.csv"):
         assert (out / name).exists(), name
     figs = {p.stem for p in (out / "figures").iterdir()}

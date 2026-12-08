@@ -184,3 +184,16 @@ def test_run_passes_kept_clip_set_to_coupling(tmp_path, adapters, monkeypatch):
     coup = pd.read_csv(out / "coupling.csv")
     assert set(zip(coup.patient, coup.clip_id)) <= seen["keep"]
     assert {"comodulograms.png", "coupling_mi_distribution.png"} <= {p.name for p in (out / "figures").iterdir()}
+
+
+# ----------------------------------------------------------------------------- I7
+
+def test_run_writes_daynight_summary(tmp_path, adapters):
+    from rnsbursts.descriptive import DAYNIGHT_COLUMNS
+
+    c, out = _gated(tmp_path)
+    assert _run(c, out, "fake") == 0
+    dn = pd.read_csv(out / "daynight_summary.csv")
+    assert list(dn.columns) == DAYNIGHT_COLUMNS
+    assert set(dn["period"]) == {"day", "night"} and set(dn["band"]) >= {"beta"}
+    assert dn["ap_exponent_median"].notna().all()

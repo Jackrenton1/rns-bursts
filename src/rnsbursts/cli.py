@@ -478,7 +478,7 @@ def _example_clip(source, features, cfg, k, fig_dir, fmt, patients):
 
 def cmd_run(args) -> int:
     from .coupling import coupling_table
-    from .descriptive import pretrigger_summary
+    from .descriptive import daynight_summary, pretrigger_summary
     from .features import build_feature_table
     from . import figures as F
 
@@ -542,6 +542,10 @@ def cmd_run(args) -> int:
         log.info("coupling")
         coupling = coupling_table(source, cfg, out, keep_clips=ex["kept_ids"])
         outputs += ["coupling.csv", "coupling_comod.npz"]
+
+    log.info("day/night descriptive summary (amp_rel_mean, aperiodic exponent)")
+    daynight_summary(features, ex["kept_ids"]).to_csv(out / "daynight_summary.csv", index=False)
+    outputs.append("daynight_summary.csv")
 
     log.info("pre-trigger summary")
     pre = pretrigger_summary(source, cfg, k)

@@ -1,4 +1,6 @@
 import numpy as np
+import pandas as pd
+import pytest
 
 from rnsbursts.descriptive import pretrigger_summary
 from rnsbursts.io.synthetic import SyntheticSource
@@ -32,3 +34,38 @@ def test_no_nonscheduled_clips_gives_empty_frame(cfg):
     src = SyntheticSource(1, 2, seed=1, frac_long_episode=0.0, dur_s=40, n_channels=1)
     df = pretrigger_summary(src, cfg, K_TEST)
     assert len(df) == 0 and "n_clips" in df.columns
+
+
+def _feat_rows():
+    import numpy as np
+    rows = []
+    for p in ("A", "B"):
+        for i in range(8):
+            for band in ("beta", "low_gamma"):
+                rows.append(dict(patient=p, clip_id=f"{p}{i}", channel="CH1", band=band,
+                                 trigger="scheduled" if i < 6 else "long_episode", night=i % 2 == 1,
+                                 amp_rel_mean=float(i + 1) if i != 2 else np.nan,
+                                 ap_exponent=1.0 + 0.1 * i))
+    return pd.DataFrame(rows)
+
+
+def test_daynight_summary_columns_and_values():
+    from rnsbursts.descriptive import DAYNIGHT_COLUMNS, daynight_summary
+
+    out = daynight_summary(_feat_rows())
+    assert list(out.columns) == DAYNIGHT_COLUMNS
+    for col in ("amp_rel_mean_median", "amp_rel_mean_q25", "amp_rel_mean_q75",
+                "ap_exponent_median", "ap_exponent_q25", "ap_exponent_q75", "period", "n_clips"):
+        assert col in out.columns
+    assert not ({"p", "p_value", "p_bh"} & set(out.columns))  # descriptive: no p-values
+    r = out[(out.patient == "A") & (out.band == "beta") & (out.period == "day")].iloc[0]
+    assert r.n_clips == 3 and r.amp_rel_mean_median == 3.0  # clips 0, 2 (amp NaN), 4 -> 1, 5
+    assert r.ap_exponent_median == pytest.approx(1.2)
+    assert len(out) == 2 * 2 * 2  # patient x band x period, scheduled clips only
+
+
+def test_daynight_summary_restricted_to_kept_clips():
+    from rnsbursts.descriptive import daynight_summary
+
+    out = daynight_summary(_feat_rows(), keep_clips={("A", "A0"), ("A", "A1")})
+    assert set(out.patient) == {"A"} and out.n_clips.tolist() == [1, 1, 1, 1]
