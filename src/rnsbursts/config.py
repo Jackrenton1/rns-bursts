@@ -10,6 +10,7 @@ import yaml
 ALLOWED_LOWPASS = {30, 60, 90, 120}
 ALLOWED_HIGHPASS = {4, 8, 12}
 APERIODIC_MODES = {"fixed", "knee"}
+BAND_NAMES = ("beta", "low_gamma", "low_gamma_narrow")
 
 _REQUIRED = [
     "fs", "timezone", "day_hours", "rns", "bands", "morlet", "welch", "aperiodic",
@@ -46,8 +47,9 @@ def validate_config(cfg: dict) -> dict:
         raise ValueError(f"config: aperiodic.mode must be one of {sorted(APERIODIC_MODES)}")
     k = cfg["bursts"].get("k")
     if k is not None:
-        if not isinstance(k, dict) or not k:
-            raise ValueError("config: bursts.k must be null or a mapping {band: k} of positive numbers")
+        if not isinstance(k, dict) or set(k) != set(BAND_NAMES):
+            raise ValueError(f"config: bursts.k must be null or a mapping with exactly the bands "
+                             f"{list(BAND_NAMES)} to positive numbers")
         for band, v in k.items():
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
                 raise ValueError(f"config: bursts.k.{band} must be a positive number, got {v!r}")

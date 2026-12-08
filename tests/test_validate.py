@@ -30,6 +30,55 @@ def test_match_requires_half_of_reference_span_and_beta_peak():
     assert match_bursts([_b(10.0, 10.3, f=35.0)], [p], (13, 30))[0] is None  # peak outside beta
 
 
+def test_match_requires_peak_within_3hz_of_planted():
+    p = PlantedBurst(0, 10.0, 6, 20.0, 8.0)
+    assert match_bursts([_b(10.0, 10.3, f=23.0)], [p], (13, 30))[0] == 0
+    assert match_bursts([_b(10.0, 10.3, f=23.5)], [p], (13, 30))[0] is None
+    assert match_bursts([_b(10.0, 10.3, f=16.5)], [p], (13, 30))[0] is None
+
+
+def test_calibration_and_acceptance_never_share_a_clip(cfg, monkeypatch):
+    import types
+    import rnsbursts.io.synthetic as syn
+    import rnsbursts.validate as V
+    from rnsbursts.bursts import calibrate_k
+
+    seen = []
+    def fake_make_clip(rng, **kw):            # record the generator, return a flat (dropped) clip
+        seen.append(str(rng.bit_generator.state["state"]))
+        return types.SimpleNamespace(data=np.zeros((1, 100))), {}
+    monkeypatch.setattr(syn, "make_clip", fake_make_clip)
+
+    class Stop(Exception):
+        pass
+    def stop(*a, **kw):
+        raise Stop
+    monkeypatch.setattr(V, "sensitivity_curve", stop)
+    k = {"beta": 5.5, "low_gamma": 5.75, "low_gamma_narrow": 5.25}
+    for s in (0, 1):
+        seen.clear()
+        with pytest.raises(ValueError):          # all clips dropped: no k reaches the target
+            calibrate_k(cfg, seed=s, n_clips_per_condition=2)
+        cal = set(seen)
+        seen.clear()
+        with pytest.raises(Stop):
+            V.run_acceptance(cfg, k, seed=s, n_clips_per_condition=2)
+        acc = set(seen)
+        assert len(cal) == len(acc) == 4 * 3 * 3 * 2     # every condition incl. high-pass 4/8/12
+        assert not cal & acc
+
+
+@pytest.mark.parametrize("bad", [{"beta": 5.5}, {"beta": 5.5, "low_gamma": 5.75, "low_gamma_narrow": 0},
+                                 {"beta": 5.5, "low_gamma": 5.75, "low_gamma_narrow": 5.0, "x": 1.0}, 5.5])
+def test_run_acceptance_checks_k_before_tables(cfg, monkeypatch, bad):
+    import rnsbursts.validate as V
+    def boom(*a, **kw):
+        raise AssertionError("tables built before k was checked")
+    monkeypatch.setattr(V, "calibration_table", boom)
+    with pytest.raises(ValueError, match="k must map"):
+        V.run_acceptance(cfg, bad)
+
+
 def test_match_is_one_to_one():
     ps = [PlantedBurst(0, 10.0, 6, 20.0, 8.0), PlantedBurst(0, 10.35, 6, 20.0, 8.0)]
     m = match_bursts([_b(9.9, 10.8)], ps, (13, 30))

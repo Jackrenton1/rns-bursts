@@ -6,7 +6,9 @@ threshold, passed, comparison, detail``) and writes nothing; supporting tables r
 
 Rows (controller rulings after the first acceptance run):
 
-* ``false_rate`` - fresh-seed pure 1/f clips at each band's own k, every condition x band: fail
+* ``false_rate`` - fresh pure 1/f clips (stream 3, never the calibration clips) over the
+  calibration grid (exponents x low-pass {60, 90, 120} x high-pass {4, 8, 12}) at each band's
+  own k, every condition x band: fail
   only if the count is significantly above ``max_false_rate_per_s`` x valid seconds (one-sided
   exact Poisson test, p < 0.05 per condition x band, no multiplicity correction). Value = the
   smallest p.
@@ -24,6 +26,7 @@ Hz, 4-8 cycles, non-overlapping with >= 0.5 s gaps, >= 1 s from the clip ends), 
 exponent, production path (``prepare_channel`` -> ``detect_bursts`` at k_beta). A planted burst's
 reference span is its Hann half-amplitude span, [start + T/4, start + 3T/4] with T the window
 length; a detection matches when it overlaps >= 50% of that span and its peak lies in beta
+and within +/- 3 Hz of the planted frequency
 (one-to-one, largest overlap first); onset error = detected onset - (start + T/4).
 """
 from __future__ import annotations
@@ -33,6 +36,7 @@ import copy
 import numpy as np
 import pandas as pd
 
+from rnsbursts.config import BAND_NAMES
 from rnsbursts.bandwidth import band_plan, coupling_allowed, usable_range
 from rnsbursts.bursts import (
     CAL_EXPONENTS, _valid_seconds, calibration_table, detect_bursts, prepare_channel,
@@ -47,6 +51,8 @@ FLOOR_RATIO_TOL = 0.10
 FLOOR_MAX_MULT = 4.0
 ONSET_MAX_S = 0.050
 POISSON_ALPHA = 0.05
+FALSE_RATE_STREAM = 3  # calibration uses stream 0: the acceptance never re-scores its clips
+MATCH_FREQ_TOL_HZ = 3.0
 
 
 # ------------------------------------------------------------------------------ matching
@@ -60,12 +66,15 @@ def reference_span(p: PlantedBurst) -> tuple[float, float]:
 def match_bursts(detections: list[Burst], planted: list[PlantedBurst],
                  band: tuple[float, float]) -> list[int | None]:
     """For each planted burst, the index of its matched detection (or None), one-to-one:
-    overlap >= 50% of the planted reference span, detection peak inside ``band``."""
+    overlap >= 50% of the planted reference span, detection peak inside ``band`` and within
+    +/- 3 Hz of the planted frequency."""
     cands = []
     for i, p in enumerate(planted):
         p0, p1 = reference_span(p)
         for j, d in enumerate(detections):
             if not band[0] <= d.peak_freq_hz <= band[1]:
+                continue
+            if abs(d.peak_freq_hz - p.freq_hz) > MATCH_FREQ_TOL_HZ + 1e-9:
                 continue
             ov = min(p1, d.offset_s) - max(p0, d.onset_s)
             if ov >= 0.5 * (p1 - p0) - 1e-9:
@@ -296,14 +305,12 @@ def run_acceptance(cfg: dict, k: dict[str, float], seed: int = 0, n_clips_per_co
                    n_recovery_clips: int = 40) -> pd.DataFrame:
     """Acceptance report at frozen per-band ``k`` (spec 5.9, rows in the module docstring);
     every row must pass before patient data. Writes nothing."""
-    if not isinstance(k, dict) or "beta" not in k:
-        raise ValueError("run_acceptance: k must be a per-band mapping containing 'beta'")
+    if not isinstance(k, dict) or set(k) != set(BAND_NAMES) or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in k.values()):
+        raise ValueError(f"run_acceptance: k must map exactly {list(BAND_NAMES)} to positive numbers")
     limit = cfg["bursts"]["max_false_rate_per_s"]
     fr = calibration_table(cfg, seed=seed, n_clips_per_condition=n_clips_per_condition,
-                           ks=sorted(set(k.values())))
-    missing = set(fr.band) - set(k)
-    if missing:
-        raise ValueError(f"run_acceptance: no k for bands {sorted(missing)}")
+                           ks=sorted(set(k.values())), stream=FALSE_RATE_STREAM)
     fr = fr[fr.k == fr.band.map(k)].reset_index(drop=True)
     fr = false_rate_pvalues(fr, limit)
     w = fr.loc[fr.p_value.idxmin()]

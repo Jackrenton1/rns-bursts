@@ -81,9 +81,15 @@ def test_run_record_fields(tmp_path, cfg):
 
 
 def test_bursts_k_null_or_positive_mapping(tmp_path):
-    ok = _write_modified(tmp_path, "  k: null ", "  k: {beta: 5.5, low_gamma: 6} ")
-    assert load_config(ok)["bursts"]["k"] == {"beta": 5.5, "low_gamma": 6}
-    for bad in ("  k: 5.75 ", "  k: {beta: -1} ", "  k: {beta: true} ", "  k: {beta: x} ", "  k: {} "):
+    full = "  k: {beta: 5.5, low_gamma: 6, low_gamma_narrow: 5.25} "
+    ok = _write_modified(tmp_path, "  k: null ", full)
+    assert load_config(ok)["bursts"]["k"] == {"beta": 5.5, "low_gamma": 6, "low_gamma_narrow": 5.25}
+    for bad in ("  k: 5.75 ", "  k: {} ",
+                "  k: {beta: 5.5, low_gamma: 6} ",                                  # missing band
+                "  k: {beta: 5.5, low_gamma: 6, low_gamma_narrow: 5, alpha: 3} ",  # unknown band
+                "  k: {beta: -1, low_gamma: 6, low_gamma_narrow: 5} ",
+                "  k: {beta: true, low_gamma: 6, low_gamma_narrow: 5} ",
+                "  k: {beta: x, low_gamma: 6, low_gamma_narrow: 5} "):
         p = _write_modified(tmp_path, "  k: null ", bad)
         with pytest.raises(ValueError, match="bursts.k"):
             load_config(p)

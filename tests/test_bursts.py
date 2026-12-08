@@ -124,6 +124,38 @@ def test_masked_span_breaks_burst(cfg):
             assert near[0].offset_s <= 31.75 and near[1].onset_s >= 32.25
 
 
+@pytest.mark.parametrize("peak_hz,beta_n,gamma_n", [(30, 1, 1), (31, 0, 1), (29, 1, 0)])
+def test_burst_straddling_30hz_windowed_labelling(peak_hz, beta_n, gamma_n):
+    """Windowed labelling (band +- 1 row): a burst spanning 28-32 Hz is detected in the band
+    holding its peak; a peak exactly at the shared 30 Hz edge counts in both bands."""
+    power, ap, mask = _flat()
+    rows = np.flatnonzero((FREQS >= 28) & (FREQS <= 32))
+    power[rows, 500:700] = 8.0
+    power[np.flatnonzero(FREQS == peak_hz), 500:700] = 12.0
+    beta = detect_bursts(power, FREQS, ap, mask, FS, (13, 30), k=4.0)
+    gamma = detect_bursts(power, FREQS, ap, mask, FS, (30, 40), k=4.0)
+    assert len(beta) == beta_n and len(gamma) == gamma_n
+    assert all(b.peak_freq_hz == peak_hz for b in beta + gamma)
+
+
+def test_calibration_table_equals_detect_bursts(cfg):
+    from rnsbursts.bursts import calibration_rng, calibration_table
+    ks = [4.0, 5.5]
+    t = calibration_table(cfg, seed=5, n_clips_per_condition=1, ks=ks, exponents=(1.5,),
+                          lowpasses=(90,), highpasses=(8,), n_channels=2)
+    clip, _ = make_clip(calibration_rng(5, 0, 1.5, 90, 8, 0), exponent=1.5, lowpass_hz=90,
+                        highpass_hz=8, n_channels=2)
+    want = {}
+    for x in clip.data:
+        prep = prepare_channel(x, FS, FilterSettings(90, 8), cfg)
+        for name, band in prep.bands.items():
+            for k in ks:
+                n = len(detect_bursts(prep.power, prep.freqs, prep.ap_psd, prep.invalid, FS, band, k))
+                want[(name, k)] = want.get((name, k), 0) + n
+    got = {(r.band, r.k): r.n_bursts for r in t.itertuples()}
+    assert got == want and sum(want.values()) > 0
+
+
 # ---------------------------------------------------------------- production channel path
 
 def test_tfr_freqs_cover_band_neighbours(cfg):
@@ -261,6 +293,8 @@ def test_calibrated_k_is_smallest_passing_per_band(calibration, cfg):
     assert set(k) == {"beta", "low_gamma", "low_gamma_narrow"}
     limit = cfg["bursts"]["max_false_rate_per_s"]
     assert set(table.exponent) == {1.0, 1.5, 2.0, 2.5} and set(table.lowpass_hz) == {60, 90, 120}
+    assert set(table.highpass_hz) == {4, 8, 12}
+    assert table.groupby(["exponent", "lowpass_hz", "highpass_hz"]).ngroups == 36
     assert set(table[table.band == "low_gamma"].lowpass_hz) == {90, 120}
     assert set(table[table.band == "low_gamma_narrow"].lowpass_hz) == {60}
     for band, kb in k.items():
@@ -277,7 +311,8 @@ def test_no_bursts_on_pure_noise_at_calibrated_k(acceptance, cfg):
     from scipy.stats import poisson
     rates = acceptance.attrs["false_rates"]
     k = acceptance.attrs["k"]
-    assert len(rates) == 4 * (2 + 2 + 2)  # exponents x (beta + one gamma band) per low-pass
+    # exponents x high-pass {4, 8, 12} x (beta + one gamma band) per low-pass
+    assert len(rates) == 4 * 3 * (2 + 2 + 2) and set(rates.highpass_hz) == {4, 8, 12}
     assert (rates.k == rates.band.map(k)).all()
     limit = cfg["bursts"]["max_false_rate_per_s"]
     p = poisson.sf(rates.n_bursts - 1, limit * rates.valid_s)

@@ -13,9 +13,15 @@ clip x channel aperiodic fit at that frequency::
                    keep if extent >= min_cycles / f*
     Burst(onset = first / fs, offset = (last + 1) / fs, f*, peak ratio)
 
-Only the band's rows plus the nearest row below and above it are labelled: the neighbour rows
-let a component that really peaks outside the band (an alpha burst bleeding into 13 Hz) be
-recognised and rejected instead of being cut at the band edge and counted.
+Only the band's rows plus the nearest row below and above it are labelled (windowed labelling;
+ratified): the neighbour rows let a component that really peaks outside the band (an alpha burst
+bleeding into 13 Hz) be recognised and rejected instead of being cut at the band edge and
+counted. Adjacent bands share their edge (beta 13-30, low gamma 30-..): a component straddling
+30 Hz is labelled separately in each band's window and is detected in the band that contains its
+peak *within that window*; a peak exactly at 30 Hz lies in both bands, so such a burst is
+counted in both (both edges inclusive, as specified). A component peaking at 31 Hz is rejected
+in beta (its window's top neighbour row holds the peak) and detected in low gamma, and vice versa
+at 29 Hz.
 
 Calibration (spec 5.5, 5.9)
 ---------------------------
@@ -23,7 +29,8 @@ Calibration (spec 5.5, 5.9)
 bursts per second per band"): for each band, the smallest value on ``K_GRID`` (2.0-20.0 by
 0.25) whose worst-case false-burst rate over the conditions where that band exists is <=
 ``bursts.max_false_rate_per_s``. Conditions: pure 1/f clips with exponents
-{1.0, 1.5, 2.0, 2.5} x low-pass {60, 90, 120} x high-pass 4, each with its ``band_plan``. Each
+{1.0, 1.5, 2.0, 2.5} x low-pass {60, 90, 120} x high-pass {4, 8, 12}, each with its
+``band_plan`` (spec 5.9: every low-pass and high-pass setting). Each
 clip x channel goes through the production path (QC mask, Welch, aperiodic fit over the usable
 range, Morlet power, invalid zones). The count is evaluated at *every* grid k (no monotonicity
 assumption): the Morlet power is computed once per channel and all grid values are scored on
@@ -50,7 +57,7 @@ from rnsbursts.types import Burst, FilterSettings
 K_GRID = np.round(np.arange(2.0, 20.0 + 1e-9, 0.25), 2)
 CAL_EXPONENTS = (1.0, 1.5, 2.0, 2.5)
 CAL_LOWPASS = (60, 90, 120)
-CAL_HIGHPASS = 4
+CAL_HIGHPASS = (4, 8, 12)
 _FOUR = ndi.generate_binary_structure(2, 1)
 _NEAR_HZ = 1.0
 _ENV_EDGE_CYCLES = 3.0  # envelope detector: invalid margin, in cycles of the band's low edge
@@ -340,15 +347,24 @@ def channel_bursts(prep: ChannelTFR, cfg: dict, k: float | dict[str, float],
 
 # ------------------------------------------------------------------------------ calibration
 
+def calibration_rng(seed: int, stream: int, exponent: float, lowpass: float, highpass: float,
+                    j: int) -> np.random.Generator:
+    """Generator for pure-noise clip j of a condition. ``stream`` separates uses of the same
+    ``seed``: 0 = calibration, 3 = acceptance false-rate check (1 = recovery, 2 = stim)."""
+    return np.random.default_rng([seed, stream, int(round(10 * exponent)), int(lowpass),
+                                  int(highpass), j])
+
+
 def calibration_table(cfg: dict, seed: int = 0, n_clips_per_condition: int = 20,
                       ks=None, exponents=CAL_EXPONENTS, lowpasses=CAL_LOWPASS,
-                      highpass: float = CAL_HIGHPASS, dur_s: float = 90.0,
-                      n_channels: int = 4) -> pd.DataFrame:
+                      highpasses=CAL_HIGHPASS, dur_s: float = 90.0,
+                      n_channels: int = 4, stream: int = 0) -> pd.DataFrame:
     """False-burst counts on pure 1/f clips for every condition x band x k.
 
+    Conditions: ``exponents x lowpasses x highpasses``, each with its ``band_plan``.
     Columns: ``exponent, lowpass_hz, highpass_hz, band, k, n_bursts, valid_s, rate_per_s,
     n_channels`` (``n_channels`` = clip x channels analysed). Clip j of a condition uses
-    ``default_rng([seed, 0, round(10*exponent), lowpass, j])``.
+    ``calibration_rng(seed, stream, exponent, lowpass, highpass, j)``.
     """
     from rnsbursts.io.synthetic import make_clip
 
@@ -358,38 +374,40 @@ def calibration_table(cfg: dict, seed: int = 0, n_clips_per_condition: int = 20,
     rows = []
     for expo in exponents:
         for lp in lowpasses:
-            filt = FilterSettings(lp, highpass)
-            plan = band_plan(filt, cfg)
-            counts = {b: np.zeros(ks.size, int) for b in plan}
-            valid = {b: 0.0 for b in plan}
-            n_used = 0
-            for j in range(n_clips_per_condition):
-                rng = np.random.default_rng([seed, 0, int(round(10 * expo)), int(lp), j])
-                clip, _ = make_clip(rng, exponent=expo, lowpass_hz=lp, highpass_hz=highpass,
-                                    dur_s=dur_s, n_channels=n_channels, fs=fs)
-                for x in clip.data:
-                    prep = prepare_channel(x, fs, filt, cfg)
-                    if prep.reason is not None:
-                        continue
-                    n_used += 1
-                    for name, band in plan.items():
-                        ratio, f, _ = _masked_ratio(prep.power, prep.freqs, prep.ap_psd,
-                                                    prep.invalid, band)
-                        valid[name] += _valid_seconds(prep.invalid, prep.freqs, band, fs)
-                        colmax = ratio.max(axis=0)
-                        top = float(colmax.max())
-                        for i, k in enumerate(ks):
-                            if k >= top:
-                                break  # nothing above any larger k either
-                            counts[name][i] += len(_detect_ratio(ratio, f, fs, band, k, mc, colmax))
-            for name in plan:
-                for i, k in enumerate(ks):
-                    rows.append(dict(
-                        exponent=float(expo), lowpass_hz=lp, highpass_hz=highpass, band=name,
-                        k=float(k), n_bursts=int(counts[name][i]), valid_s=valid[name],
-                        rate_per_s=counts[name][i] / valid[name] if valid[name] > 0 else np.nan,
-                        n_channels=n_used,
-                    ))
+            for hp in highpasses:
+                filt = FilterSettings(lp, hp)
+                plan = band_plan(filt, cfg)
+                counts = {b: np.zeros(ks.size, int) for b in plan}
+                valid = {b: 0.0 for b in plan}
+                n_used = 0
+                for j in range(n_clips_per_condition):
+                    rng = calibration_rng(seed, stream, expo, lp, hp, j)
+                    clip, _ = make_clip(rng, exponent=expo, lowpass_hz=lp, highpass_hz=hp,
+                                        dur_s=dur_s, n_channels=n_channels, fs=fs)
+                    for x in clip.data:
+                        prep = prepare_channel(x, fs, filt, cfg)
+                        if prep.reason is not None:
+                            continue
+                        n_used += 1
+                        for name, band in plan.items():
+                            ratio, f, _ = _masked_ratio(prep.power, prep.freqs, prep.ap_psd,
+                                                        prep.invalid, band)
+                            valid[name] += _valid_seconds(prep.invalid, prep.freqs, band, fs)
+                            colmax = ratio.max(axis=0)
+                            top = float(colmax.max())
+                            for i, k in enumerate(ks):
+                                if k >= top:
+                                    break  # nothing above any larger k either
+                                counts[name][i] += len(
+                                    _detect_ratio(ratio, f, fs, band, k, mc, colmax))
+                for name in plan:
+                    for i, k in enumerate(ks):
+                        rows.append(dict(
+                            exponent=float(expo), lowpass_hz=lp, highpass_hz=hp, band=name,
+                            k=float(k), n_bursts=int(counts[name][i]), valid_s=valid[name],
+                            rate_per_s=counts[name][i] / valid[name] if valid[name] > 0 else np.nan,
+                            n_channels=n_used,
+                        ))
     return pd.DataFrame(rows)
 
 

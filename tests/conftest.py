@@ -20,10 +20,11 @@ def rng():
 
 
 # ---- Task 7: calibration and acceptance run once per session (slow) ----
-# Tests use 10 clips per calibration condition (the default is 20) to keep the suite tractable;
-# the k reported in the Task 7 report comes from the default 20. Recovery uses the default
-# 40 clips per exponent at every amplitude multiple.
-N_CLIPS_TEST = 10
+# The calibration grid is 4 exponents x 3 low-pass x 3 high-pass = 36 conditions. Tests use 6 clips
+# (x 4 channels) per condition (the production default is 20) to keep the suite tractable; the k
+# reported in the Task 7 report comes from the default 20. Recovery uses the default 40 clips per
+# exponent at every amplitude multiple.
+N_CLIPS_TEST = 6
 
 
 @pytest.fixture(scope="session")
