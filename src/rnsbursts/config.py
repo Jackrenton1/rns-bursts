@@ -15,7 +15,29 @@ BAND_NAMES = ("beta", "low_gamma", "low_gamma_narrow")
 _REQUIRED = [
     "fs", "timezone", "day_hours", "rns", "bands", "morlet", "welch", "aperiodic",
     "bursts", "qc", "periictal", "audit", "epochs", "stats",
+    "bandwidth", "time_design", "coupling", "descriptive",
 ]
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _check_ranges(cfg: dict) -> None:
+    v = _get(cfg, "coupling.min_segment_s")
+    if not _is_num(v) or v < 2:
+        raise ValueError(f"config: coupling.min_segment_s must be a number >= 2 (s), got {v!r}")
+    v = _get(cfg, "coupling.n_surrogates")
+    if not _is_int(v) or v < 0:
+        raise ValueError(f"config: coupling.n_surrogates must be an integer >= 0, got {v!r}")
+    for key in ("min_calibration_clips", "min_recovery_clips"):
+        val = (cfg.get("validation") or {}).get(key)
+        if val is not None and (not _is_int(val) or val < 1):
+            raise ValueError(f"config: validation.{key} must be an integer >= 1, got {val!r}")
 
 
 def _get(cfg: dict, dotted: str):
@@ -53,6 +75,7 @@ def validate_config(cfg: dict) -> dict:
         for band, v in k.items():
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
                 raise ValueError(f"config: bursts.k.{band} must be a positive number, got {v!r}")
+    _check_ranges(cfg)
     if not cfg["fs"] > 0:
         raise ValueError("config: fs must be positive")
     if len(cfg["day_hours"]) != 2:

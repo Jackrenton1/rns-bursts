@@ -297,10 +297,15 @@ def _terms_frame(model: str, terms: list[dict]) -> pd.DataFrame:
     return df[_EST_COLUMNS]
 
 
-def _run_r(data: pd.DataFrame, specs: list[dict], cfg: dict) -> dict:
+def _run_r(data: pd.DataFrame, specs: list[dict], cfg: dict, work_dir: Path | None = None) -> dict:
+    """Run models.R. The exchange files (model data, spec, results) go to a temporary directory
+    created inside ``work_dir`` (the run's output directory), so patient-derived data never land
+    in the system temp dir; it is removed afterwards."""
     st = cfg["stats"]
     rscript = shutil.which("Rscript")
-    with tempfile.TemporaryDirectory(prefix="rnsbursts_r_") as tmp:
+    if work_dir is not None:
+        Path(work_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rnsbursts_r_", dir=work_dir) as tmp:
         tmp = Path(tmp)
         data.reindex(columns=_R_COLUMNS).to_csv(tmp / "data.csv", index=False)
         spec = {"seed": int(st.get("seed", 0)), "n_sim": int(st.get("dharma_n_sim", 250)),
@@ -446,8 +451,9 @@ def _pick_family(diags: dict, label: str, nb_names: list[str], po_names: list[st
     return fc, names, msgs
 
 
-def _fit_r(data: pd.DataFrame, night: dict | None, slot: dict | None, cfg: dict) -> dict:
-    out = _run_r(data, _r_specs(night, slot), cfg)
+def _fit_r(data: pd.DataFrame, night: dict | None, slot: dict | None, cfg: dict,
+           work_dir: Path | None = None) -> dict:
+    out = _run_r(data, _r_specs(night, slot), cfg, work_dir)
     frames, diags = {}, {}
     for name, m in out["models"].items():
         terms = list(m.get("terms") or []) + list(m.get("per_location") or [])
@@ -785,7 +791,7 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
             parts.append(sl.assign(subset="slot"))
         data = pd.concat(parts, ignore_index=True)
         if rscript:
-            fit = _fit_r(data, mixed_night, slot_spec, cfg)
+            fit = _fit_r(data, mixed_night, slot_spec, cfg, out_dir)
         else:
             msg = ("Rscript not found: using the statsmodels GEE fallback (population-averaged, "
                    "patient-clustered, bias-reduced sandwich SEs); see diagnostics['fallback_caveats']")

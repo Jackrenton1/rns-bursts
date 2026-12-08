@@ -126,6 +126,12 @@ def cmd_calibrate(args) -> int:
     cfg = _load(args.config)
     out = Path(args.out) if args.out else Path(args.config).resolve().parent
     out.mkdir(parents=True, exist_ok=True)
+    min_cal = effective_min_clips(cfg)[0]
+    if args.n_clips < min_cal:
+        log.warning("calibrate --n-clips %d is below the gate minimum %d clips per condition "
+                    "(validation.min_calibration_clips, never below the code floor %d): fine for "
+                    "synthetic tests, but `rnsbursts run` will refuse a non-synthetic source with "
+                    "this k", args.n_clips, min_cal, FLOOR_MIN_CALIBRATION_CLIPS)
     log.info("calibrating k: %d clips per condition, seed %d", args.n_clips, args.seed)
     table = calibration_table(cfg, seed=args.seed, n_clips_per_condition=args.n_clips)
     k = k_from_table(table, cfg)  # == calibrate_k(cfg, seed, n_clips), keeping the table
@@ -479,7 +485,7 @@ def _example_clip(source, features, cfg, k, fig_dir, fmt, patients):
 def cmd_run(args) -> int:
     from .coupling import coupling_table
     from .descriptive import daynight_summary, pretrigger_summary
-    from .features import build_feature_table
+    from .features import SamplingRateError, build_feature_table
     from . import figures as F
 
     cfg = _load(args.config)
@@ -504,7 +510,10 @@ def cmd_run(args) -> int:
         source, clips, naive_tz = check_timestamps(source, clips)
 
     log.info("features")
-    features = build_feature_table(source, cfg, k, out)
+    try:
+        features = build_feature_table(source, cfg, k, out)
+    except SamplingRateError as e:
+        raise CLIError(f"refusing to analyse: {e}") from e
 
     log.info("seizures, peri-ictal exclusion, epochs, audit")
     ex = _exclusion(source, clips, cfg, pi["before_h"], pi["after_h"])
@@ -576,6 +585,7 @@ def cmd_run(args) -> int:
     write_run_record(out, cfg, "run", extra={
         "source": args.source, "source_options": options, "naive_timestamp_tz": naive_tz,
         "detector_method": detector_method(cfg),
+        "gamma_validated": False,  # acceptance covers beta recovery only (low-gamma never planted)
         "sensitivity": bool(args.sensitivity),
         "coupling": not args.no_coupling, "validation": validation, "outputs": outputs,
         "figures": [str(p.relative_to(out)) for p in figs]})

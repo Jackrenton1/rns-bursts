@@ -197,3 +197,47 @@ def test_run_writes_daynight_summary(tmp_path, adapters):
     assert list(dn.columns) == DAYNIGHT_COLUMNS
     assert set(dn["period"]) == {"day", "night"} and set(dn["band"]) >= {"beta"}
     assert dn["ap_exponent_median"].notna().all()
+
+
+# ----------------------------------------------------------------------------- m6, m8, m10
+
+class _FsSource(FakeRealSource):
+    def clips(self):
+        for c in super().clips():
+            yield dataclasses.replace(c, fs=256.0)
+
+
+def test_run_refuses_clip_fs_mismatch(tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(cli.ADAPTERS, "synthetic", _FsSource)
+    c = _write_cfg(tmp_path / "c.yaml")
+    assert _run(c, tmp_path / "o", "synthetic") == cli.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "fs 256 Hz differs from the config fs 250 Hz" in err
+
+
+class _Stop(Exception):
+    pass
+
+
+@pytest.mark.parametrize("n, floor_cfg, warned", [(5, None, True), (20, None, False),
+                                                  (20, 30, True), (30, 30, False)])
+def test_calibrate_warns_below_effective_minimum(tmp_path, monkeypatch, caplog, n, floor_cfg, warned):
+    def stop(*a, **k):
+        raise _Stop
+
+    monkeypatch.setattr(cli, "calibration_table", stop)
+    kw = {} if floor_cfg is None else {"validation__min_calibration_clips": floor_cfg}
+    c = _write_cfg(tmp_path / "c.yaml", k=None, k_calibration_clips=None, **kw)
+    with caplog.at_level("WARNING", logger="rnsbursts"), pytest.raises(_Stop):
+        cli.main(["calibrate", "--config", str(c), "--n-clips", str(n)])
+    msgs = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert bool(msgs) == warned
+    if warned:
+        assert f"--n-clips {n} is below" in msgs[0] and "will refuse" in msgs[0]
+
+
+def test_run_record_says_gamma_not_validated(tmp_path, adapters):
+    c, out = _gated(tmp_path)
+    assert _run(c, out, "fake") == 0
+    rec = json.loads((out / "run_record_run.json").read_text())
+    assert rec["gamma_validated"] is False

@@ -2,6 +2,7 @@
 import json
 import logging
 import shutil
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -529,8 +530,8 @@ def test_pick_family_warns_when_nonpd_nb_kept():
 def _force_nb_nonpd(monkeypatch):
     real = rm._run_r
 
-    def patched(data, specs, cfg):
-        out = real(data, specs, cfg)
+    def patched(data, specs, cfg, work_dir=None):
+        out = real(data, specs, cfg, work_dir)
         out["models"]["primary_nb"]["pdHess"] = False
         return out
     monkeypatch.setattr(rm, "_run_r", patched)
@@ -564,8 +565,8 @@ def test_nonpd_nb_on_equidispersed_chooses_poisson(tmp_path, monkeypatch):
 def test_failed_poisson_pooled_falls_back_to_nb_headline(tmp_path, monkeypatch):
     real = rm._run_r
 
-    def patched(data, specs, cfg):
-        out = real(data, specs, cfg)
+    def patched(data, specs, cfg, work_dir=None):
+        out = real(data, specs, cfg, work_dir)
         out["models"]["primary_poisson_pooled"] = {"family": "poisson", "error": "forced", "terms": []}
         return out
     monkeypatch.setattr(rm, "_run_r", patched)
@@ -590,3 +591,23 @@ def test_slot_family_choice(tmp_path):
 def test_fallback_records_family_choice(fallback_result):
     fc = fallback_result["diagnostics"]["family_choice"]
     assert set(fc) == FAMILY_KEYS and fc["family"] == "nbinom2" and "fallback" in fc["reason"]
+
+
+@needs_r
+def test_r_exchange_files_live_under_out_dir(tmp_path, monkeypatch):
+    """m7: the data handed to R is written inside the output directory (patient data never goes
+    to the system temp dir) and removed afterwards."""
+    import tempfile as _tf
+
+    seen = []
+    real = _tf.TemporaryDirectory
+
+    def spy(*a, **kw):
+        seen.append(kw.get("dir"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(rm.tempfile, "TemporaryDirectory", spy)
+    md = simulate(n_patients=8, n_channels=2, n_clips=20, seed=21, poisson=True)
+    run_models(md, tmp_path, CFG)
+    assert seen and all(Path(d) == tmp_path for d in seen)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("rnsbursts_r_")]

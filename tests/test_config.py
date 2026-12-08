@@ -93,3 +93,45 @@ def test_bursts_k_null_or_positive_mapping(tmp_path):
         p = _write_modified(tmp_path, "  k: null ", bad)
         with pytest.raises(ValueError, match="bursts.k"):
             load_config(p)
+
+
+# ----------------------------------------------------------------- final review m1
+
+@pytest.mark.parametrize("section", ["bandwidth", "time_design", "coupling", "descriptive"])
+def test_new_required_sections(tmp_path, section):
+    import yaml
+    raw = yaml.safe_load(DEFAULT.read_text())
+    del raw[section]
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"missing key '{section}'"):
+        load_config(p)
+
+
+@pytest.mark.parametrize("dotted, value, needle", [
+    ("coupling.min_segment_s", 1.5, "coupling.min_segment_s"),
+    ("coupling.min_segment_s", "x", "coupling.min_segment_s"),
+    ("coupling.n_surrogates", -1, "coupling.n_surrogates"),
+    ("coupling.n_surrogates", 2.5, "coupling.n_surrogates"),
+    ("validation.min_calibration_clips", 0, "validation.min_calibration_clips"),
+    ("validation.min_recovery_clips", True, "validation.min_recovery_clips"),
+])
+def test_range_checks_name_the_key(tmp_path, dotted, value, needle):
+    import yaml
+    raw = yaml.safe_load(DEFAULT.read_text())
+    sec, key = dotted.split(".")
+    raw[sec][key] = value
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=needle.replace(".", r"\.")):
+        load_config(p)
+
+
+def test_range_checks_accept_boundaries(tmp_path):
+    import yaml
+    raw = yaml.safe_load(DEFAULT.read_text())
+    raw["coupling"].update(min_segment_s=2, n_surrogates=0)
+    raw["validation"].update(min_calibration_clips=1, min_recovery_clips=1)
+    p = tmp_path / "c.yaml"
+    p.write_text(yaml.safe_dump(raw))
+    load_config(p)

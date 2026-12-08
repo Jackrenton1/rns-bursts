@@ -2,6 +2,7 @@ import dataclasses
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from rnsbursts.features import COLUMNS, build_feature_table, clip_features
 from rnsbursts.io.synthetic import SyntheticSource, make_clip
@@ -49,7 +50,8 @@ def test_unknown_lowpass_gets_rolloff_flag(cfg, rng):
     assert df.rolloff_flag.all()
     assert df.rolloff_hz.notna().all() and (df.rolloff_hz < 45).all()
     assert df.qc_flags.str.contains("rolloff_below_45").all()
-    assert df.qc_flags.str.contains("settings_unknown").all()
+    assert df.qc_flags.str.contains("filters_unknown").all()
+    assert not df.qc_flags.str.contains("settings_unknown").any()  # that name is the epoch flag
 
 
 def test_known_lowpass_no_rolloff_flag(cfg, rng):
@@ -117,3 +119,21 @@ def test_build_feature_table_writes_files(cfg, tmp_path):
     assert len(back) == len(df) > 0
     assert list(pd.read_csv(tmp_path / "exclusions.csv").columns) == ["patient", "clip_id", "channel", "reason"]
     assert not any("SYN" in p.name for p in tmp_path.iterdir())
+
+
+# ----------------------------------------------------------------- final review m5, m6
+
+def test_band_edges_recorded(cfg, rng):
+    clip = _clip(rng, lowpass_hz=60, reported_filters=FilterSettings(60, 12))
+    df, _ = clip_features(clip, cfg, k=K_TEST)
+    edges = df.drop_duplicates("band").set_index("band")[["band_lo_hz", "band_hi_hz"]]
+    assert tuple(edges.loc["beta"]) == (14, 30)
+    assert tuple(edges.loc["low_gamma_narrow"]) == (30, 50)
+
+
+def test_sampling_rate_mismatch_refused(cfg, rng):
+    from rnsbursts.features import SamplingRateError
+
+    clip = dataclasses.replace(_clip(rng), fs=256.0)
+    with pytest.raises(SamplingRateError, match=r"fs 256.*config fs 250"):
+        clip_features(clip, cfg, k=K_TEST)

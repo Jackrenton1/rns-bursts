@@ -16,12 +16,17 @@ from .timeofday import is_night
 from .types import Clip
 
 COLUMNS = ["patient", "clip_id", "timestamp", "night", "trigger", "channel", "location",
-           "lowpass_hz", "highpass_hz", "usable_s", "unmasked_s", "band", "burst_count",
+           "lowpass_hz", "highpass_hz", "usable_s", "unmasked_s", "band", "band_lo_hz", "band_hi_hz",
+           "burst_count",
            "burst_rate_per_s", "dur_mean_s", "dur_median_s", "amp_rel_mean", "peak_freq_mean_hz",
            "frac_time_in_burst", "band_power", "ap_exponent", "ap_offset", "rolloff_hz",
            "rolloff_flag", "qc_flags", "detector_method"]
 DROP_COLUMNS = ["patient", "clip_id", "channel", "reason"]
 _NAN = float("nan")
+
+
+class SamplingRateError(ValueError):
+    """A clip's sampling rate differs from the config's ``fs`` (k and the filters assume it)."""
 
 
 def _nan_none(v):
@@ -56,6 +61,11 @@ def clip_features(clip: Clip, cfg: dict, k: float | dict[str, float],
     length instead of ``qc.min_usable_s`` (applied on a copy of ``cfg``; the caller's is untouched).
     """
     fs = clip.fs
+    if float(fs) != float(cfg["fs"]):
+        raise SamplingRateError(
+            f"clip sampling rate fs {fs:g} Hz differs from the config fs {cfg['fs']:g} Hz: the "
+            f"calibrated k and the analysis assume the config rate; resample in the adapter or use "
+            f"a config (calibrated and validated) for this rate")
     data = clip.data
     if segment is not None:
         t0, t1 = segment
@@ -80,7 +90,7 @@ def clip_features(clip: Clip, cfg: dict, k: float | dict[str, float],
         rflag = bool(unknown and rolloff is not None and rolloff < flag_hz)
         flags = []
         if unknown or ch.filters.highpass_hz is None:
-            flags.append("settings_unknown")
+            flags.append("filters_unknown")
         if rflag:
             flags.append(f"rolloff_below_{flag_hz:g}")
         unmasked_s = float(prep.mask.size - prep.mask.sum()) / fs
@@ -93,7 +103,8 @@ def clip_features(clip: Clip, cfg: dict, k: float | dict[str, float],
                 patient=clip.patient, clip_id=clip.clip_id, timestamp=clip.timestamp, night=night,
                 trigger=clip.trigger, channel=ch.label, location=ch.location,
                 lowpass_hz=_nan_none(ch.filters.lowpass_hz), highpass_hz=_nan_none(ch.filters.highpass_hz),
-                usable_s=valid_s, unmasked_s=unmasked_s, band=band, burst_count=n,
+                usable_s=valid_s, unmasked_s=unmasked_s, band=band, band_lo_hz=float(lo),
+                band_hi_hz=float(hi), burst_count=n,
                 burst_rate_per_s=n / valid_s if valid_s > 0 else _NAN,
                 dur_mean_s=float(dur.mean()) if n else _NAN,
                 dur_median_s=float(np.median(dur)) if n else _NAN,
