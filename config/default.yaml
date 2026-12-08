@@ -70,5 +70,6 @@ coupling:
   n_surrogates: 200        # circular-shift surrogates per analysis
   min_segment_s: 30        # shortest contiguous unmasked run analysed
   seed: 0                  # surrogate shifts
+  max_clips_per_patient: 20  # scheduled clips analysed per patient (evenly spaced in time)
   phase_step_hz: 1         # comodulogram phase-frequency grid step
   amp_step_hz: 2           # amplitude-frequency grid step

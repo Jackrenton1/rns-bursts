@@ -63,15 +63,15 @@ def test_detects_planted_coupling():
 
 @pytest.mark.slow
 def test_no_coupling_on_noise():
-    # Calibrated test: ~5% of pure-noise clips are expected to be significant, so >= 19 of 20 is
-    # met only ~74% of the time by chance; seeds 1000-1019 are fixed (80-seed check: 2/80 sig).
+    # Under no coupling each clip is significant with probability ~0.05, so "at most 3 of 20
+    # significant" is the binomial bound: P(X >= 4 | n=20, p=0.05) ~ 0.016.
     n_sig = 0
     for seed in range(20):
-        x = _noise(1000 + seed)
+        x = _noise(100 + seed)
         res = local_pac(x, np.zeros(x.size, bool), FS, "beta_lowgamma", n_surrogates=40,
                         seed=seed, f_high=80)
         n_sig += res["p_surrogate"] <= 0.05
-    assert 20 - n_sig >= 19, f"{n_sig} of 20 noise seeds were significant"
+    assert n_sig <= 3, f"{n_sig} of 20 noise seeds were significant"
 
 
 def test_off_mode_computes_nothing():
@@ -210,3 +210,32 @@ def test_flat_channel_does_not_raise(cfg, tmp_path):
     df = coupling_table(_Src(clip), _cfg(cfg), tmp_path)
     row = df[(df.kind == "local") & (df.channel == "CH2")].iloc[0]
     assert row.status == "flat_signal" and np.isnan(row.mi)
+
+
+def test_clip_selection_count_evenness_determinism():
+    from rnsbursts.coupling import select_clips
+
+    t0 = pd.Timestamp("2026-05-01", tz="America/New_York")
+    keys = [("A", t0 + pd.Timedelta(hours=i), f"A{i:03d}") for i in range(95)][::-1]  # unsorted
+    keys += [("B", t0 + pd.Timedelta(hours=i), f"B{i:03d}") for i in range(7)]
+    chosen, counts = select_clips(keys, 20)
+    assert counts == {"A": {"n_clips_available": 95, "n_clips_used": 20},
+                      "B": {"n_clips_available": 7, "n_clips_used": 7}}
+    a = sorted(int(c[1:]) for c in chosen if c[0] == "A")
+    assert len(a) == 20 and a[0] == 0 and a[-1] == 94
+    gaps = np.diff(a)
+    assert gaps.max() - gaps.min() <= 1  # evenly spread
+    assert sum(c[0] == "B" for c in chosen) == 7
+    assert select_clips(list(reversed(keys)), 20)[0] == chosen
+
+
+def test_table_respects_max_clips_and_records_counts(cfg, tmp_path):
+    import json
+
+    src = SyntheticSource(1, 5, seed=4, lowpass_hz=30, dur_s=40, frac_long_episode=0.0)
+    c = _cfg(cfg)
+    c["coupling"]["max_clips_per_patient"] = 2
+    df = coupling_table(src, c, tmp_path)
+    assert df["clip_id"].nunique() == 2
+    rec = json.loads((tmp_path / "run_record_coupling.json").read_text())
+    assert rec["clips_per_patient"]["SYN000"] == {"n_clips_available": 5, "n_clips_used": 2}

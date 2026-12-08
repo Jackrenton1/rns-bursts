@@ -145,9 +145,32 @@ def _row(clip, kind, channel, lowpass, res, status=None):
             "n_surrogates": res.get("n_surrogates", nan)}
 
 
+def select_clips(keys: list[tuple[str, pd.Timestamp, str]], max_per_patient: int) -> tuple[set, dict]:
+    """Choose at most ``max_per_patient`` clips per patient: sort by timestamp (clip id breaks
+    ties) and take evenly spaced indices, so the choice is deterministic and spans the whole
+    recording. ``keys`` = (patient, timestamp, clip_id). Returns (selected clip ids, per-patient
+    ``{"n_clips_available", "n_clips_used"}``)."""
+    by_patient: dict[str, list] = {}
+    for patient, ts, cid in keys:
+        by_patient.setdefault(patient, []).append((ts, cid))
+    chosen, counts = set(), {}
+    for patient, items in by_patient.items():
+        items.sort()
+        n = len(items)
+        idx = np.arange(n) if n <= max_per_patient else np.round(
+            np.linspace(0, n - 1, max_per_patient)).astype(int)
+        chosen.update(items[i][1] for i in idx)
+        counts[patient] = {"n_clips_available": n, "n_clips_used": len(idx)}
+    return chosen, counts
+
+
 def coupling_table(source: ClipSource, cfg: dict, out_dir: Path) -> pd.DataFrame:
     """PAC for every scheduled clip: one ``local`` row per channel and one ``cross`` row per
-    ordered channel pair whose locations are both known and differ (different leads).
+    ordered channel pair whose locations are both known and differ. ChannelInfo has no lead id,
+    so "different lead" is approximated by "different location". At most
+    ``coupling.max_clips_per_patient`` scheduled clips per patient are analysed (``select_clips``).
+    In ``beta_lowgamma`` the phase band's top (30 Hz) touches the amplitude band's bottom (30 Hz),
+    as specified.
 
     Gating is per channel from that channel's own filter settings (never cached per patient); a
     cross pair needs both channels allowed and runs the lesser mode with the smaller ``f_high``.
@@ -164,8 +187,10 @@ def coupling_table(source: ClipSource, cfg: dict, out_dir: Path) -> pd.DataFrame
         counter += 1
         return int(np.random.SeedSequence([cc["seed"], counter]).generate_state(1)[0])
 
+    keys = [(c.patient, c.timestamp, c.clip_id) for c in source.clips() if c.trigger == "scheduled"]
+    chosen, clip_counts = select_clips(keys, cc["max_clips_per_patient"])
     for clip in source.clips():
-        if clip.trigger != "scheduled":
+        if clip.trigger != "scheduled" or clip.clip_id not in chosen:
             continue
         chans = []
         for x, ch in zip(clip.data, clip.channels):
@@ -211,5 +236,6 @@ def coupling_table(source: ClipSource, cfg: dict, out_dir: Path) -> pd.DataFrame
                      "phase_step_hz": kw["phase_step"], "amp_step_hz": kw["amp_step"],
                      "n_surrogates": kw["n_surrogates"], "seed": cc["seed"],
                      "min_segment_s": kw["min_segment_s"], "summary": "mean comod_ over grid"},
-        "n_rows": len(df)})
+        "n_rows": len(df), "max_clips_per_patient": cc["max_clips_per_patient"],
+        "clips_per_patient": clip_counts})
     return df
