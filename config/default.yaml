@@ -26,6 +26,18 @@ bursts:
   method: aperiodic
 qc:
   min_usable_s: 30
+  flat_std_uv: 1.0e-6      # unmasked std below this = flat/disconnected channel
+  sat_margin_s: 0.1        # dilation of saturated samples
+  sat_tol: 0.005           # samples within this fraction of the rail are saturated
+  sat_min_run: 3           # rail samples needed in one run to infer a rail
+  sat_max_gap: 2           # rail hits <= this many samples apart belong to one run
+  rail_uv: null            # fixed rail in uV; null = infer from the clip
+  stim_margin_s: 0.25      # dilation of stimulation hits
+  stim_z_thresh: 6.0       # hit if feature exceeds this many robust sd
+  stim_core_frac: 0.4      # fraction of samples in the shortest-interval background estimate
+  stim_min_events: 5       # supra-threshold events required ...
+  stim_event_window_s: 0.1 # ... within this window (a pulse train repeats; a transient does not)
+  stim_max_event_samples: 3 # an event (pulse) spans at most this many samples; longer = slope/wave
 periictal:
   before_h: 2
   after_h: 6

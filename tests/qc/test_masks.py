@@ -89,3 +89,74 @@ def test_usable_seconds():
     m = np.zeros(1000, bool)
     m[:250] = True
     assert usable_seconds(m, 250) == 3.0
+
+
+# ---- fix round 1: config, repetition requirement, physiology false-mask guards ----
+
+def _bg_sd(clip):
+    return float(np.std(clip.data[0]))
+
+
+@pytest.mark.parametrize("exponent", [1.0, 2.5])
+@pytest.mark.parametrize("height", [5.0, 8.0])
+def test_isolated_sharp_wave_not_masked(exponent, height):
+    clip, _ = make_clip(np.random.default_rng(21), exponent=exponent)
+    x = clip.data[0].copy()
+    sd = x.std()
+    n = int(0.07 * 250)  # ~70 ms biphasic (up-down) transient
+    tri = np.concatenate([np.linspace(0, 1, n // 4), np.linspace(1, -1, n // 2), np.linspace(-1, 0, n - n // 4 - n // 2)])
+    for t0 in (20, 45, 70):
+        x[int(t0 * 250): int(t0 * 250) + len(tri)] += height * sd * tri
+    assert stim_mask(x, 250).mean() <= 0.01
+
+
+@pytest.mark.parametrize("exponent", [1.0, 2.5])
+@pytest.mark.parametrize("f", [1.0, 2.0])
+def test_slow_high_amplitude_wave_not_masked(exponent, f):
+    clip, _ = make_clip(np.random.default_rng(22), exponent=exponent)
+    x = clip.data[0] + 5.0 * clip.data[0].std() * np.sin(2 * np.pi * f * np.arange(clip.data.shape[1]) / 250)
+    assert stim_mask(x, 250).mean() <= 0.01
+    assert not saturation_mask(x, 250).any()
+
+
+@pytest.mark.parametrize("freq", [125, 200])
+@pytest.mark.parametrize("exponent", [1.0, 2.5])
+def test_two_stim_epochs_different_amplitudes(freq, exponent):
+    clip, truth = make_clip(np.random.default_rng(23), exponent=exponent,
+                            stim=[StimSpec(freq, 10, 12.0, 400), StimSpec(freq, 50, 15.0, 100)])
+    assert 0.29 < truth["stim_mask"].mean() < 0.31
+    m = stim_mask(clip.data[0], 250)
+    s = truth["stim_mask"]
+    first, second = s & (np.arange(s.size) < 40 * 250), s & (np.arange(s.size) >= 40 * 250)
+    assert m[first].mean() >= 0.95 and m[second].mean() >= 0.95
+
+
+def test_biphasic_both_polarity_train_detected():
+    """Contamination on both sides of the background (every sample a +/- pulse half)."""
+    clip, _ = make_clip(np.random.default_rng(24), exponent=1.5)
+    x = clip.data[0].copy()
+    sl = slice(20 * 250, 30 * 250)
+    x[sl][0::4] += 300.0
+    x[sl][2::4] -= 300.0
+    m = stim_mask(x, 250)
+    assert m[sl].mean() >= 0.95 and m.sum() - m[sl].sum() < 0.5 * 250 * 2
+
+
+def test_defaults_match_yaml(cfg):
+    import inspect
+    q = cfg["qc"]
+    s, t = inspect.signature(stim_mask).parameters, inspect.signature(saturation_mask).parameters
+    assert (s["margin_s"].default, s["z_thresh"].default, s["core_frac"].default,
+            s["min_events"].default, s["window_s"].default, s["max_event_samples"].default) == (
+        q["stim_margin_s"], q["stim_z_thresh"], q["stim_core_frac"], q["stim_min_events"], q["stim_event_window_s"], q["stim_max_event_samples"])
+    assert (t["margin_s"].default, t["tol"].default, t["min_run"].default, t["max_gap"].default, t["rail_uv"].default) == (
+        q["sat_margin_s"], q["sat_tol"], q["sat_min_run"], q["sat_max_gap"], q["rail_uv"])
+
+
+def test_channel_mask_reads_config(cfg):
+    clip, _ = make_clip(np.random.default_rng(25), exponent=1.5, stim=[StimSpec(125, 20, 5.0, 400)])
+    base, _ = channel_mask(clip.data[0], 250, cfg)
+    wide = {**cfg, "qc": {**cfg["qc"], "stim_margin_s": 1.0}}
+    assert channel_mask(clip.data[0], 250, wide)[0].sum() > base.sum()
+    strict = {**cfg, "qc": {**cfg["qc"], "stim_z_thresh": 1e6}}
+    assert channel_mask(clip.data[0], 250, strict)[0].sum() == 0
