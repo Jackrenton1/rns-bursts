@@ -63,6 +63,8 @@ class AperiodicFit:
     def psd(self, freqs: np.ndarray) -> np.ndarray:
         """Aperiodic fit as linear power density (same units as ``welch_psd``)."""
         f = np.asarray(freqs, float)
+        if np.any(f <= 0):
+            raise ValueError("AperiodicFit.psd: frequencies must be > 0")
         if self.knee is None:
             log_p = self.offset - self.exponent * np.log10(f)
         else:
@@ -75,6 +77,8 @@ def fit_aperiodic(
     psd: np.ndarray,
     frange: tuple[float, float],
     mode: Literal["fixed", "knee"] = "fixed",
+    peak_width_limits: tuple[float, float] = (1.0, 12.0),
+    max_n_peaks: int = 6,
 ) -> AperiodicFit:
     """Fit the aperiodic component with specparam; peaks are modelled so they do not bias it."""
     if mode not in ("fixed", "knee"):
@@ -82,7 +86,8 @@ def fit_aperiodic(
     from specparam import SpectralModel
 
     model = SpectralModel(
-        aperiodic_mode=mode, peak_width_limits=(1.0, 12.0), max_n_peaks=6, verbose=False
+        aperiodic_mode=mode, peak_width_limits=tuple(peak_width_limits), max_n_peaks=int(max_n_peaks),
+        verbose=False
     )
     model.fit(np.asarray(freqs, float), np.asarray(psd, float), [float(frange[0]), float(frange[1])])
     p = np.asarray(model.get_params("aperiodic"), float)
@@ -91,17 +96,88 @@ def fit_aperiodic(
     return AperiodicFit(offset=float(p[0]), exponent=float(p[1]), knee=None)
 
 
-def morlet_power(x: np.ndarray, fs: float, freqs: np.ndarray, n_cycles: float = 7) -> np.ndarray:
+def morlet_power(
+    x: np.ndarray,
+    fs: float,
+    freqs: np.ndarray,
+    n_cycles: float = 7,
+    mask: np.ndarray | None = None,
+) -> np.ndarray:
     """Morlet time-frequency power, shape ``(n_freqs, n_samples)``.
 
     Scaled to one-sided PSD density (units^2/Hz): MNE's power for white noise of
     variance s2 is 2*s2, and the one-sided density is 2*s2/fs, so power/fs.
+    Masked samples are replaced by the unmasked mean before convolution (no NaN
+    propagation); use ``tfr_invalid`` to find the contaminated samples.
     """
     from mne.time_frequency import tfr_array_morlet
 
-    x = np.asarray(x, float)
+    x = np.array(x, float)
+    freqs = np.asarray(freqs, float)
+    if mask is not None:
+        mask = np.asarray(mask, bool)
+        if mask.shape != x.shape:
+            raise ValueError("morlet_power: x and mask must have the same shape")
+        if mask.all():
+            raise ValueError("morlet_power: every sample is masked")
+        x[mask] = x[~mask].mean()
+    half = n_cycles / (2.0 * freqs.min())
+    if 2 * half * fs > x.size:
+        raise ValueError(
+            f"morlet_power: wavelet at {freqs.min():g} Hz ({2 * half:.2f} s) is longer than "
+            f"the signal ({x.size / fs:.2f} s)"
+        )
     p = tfr_array_morlet(
-        x[None, None, :], sfreq=fs, freqs=np.asarray(freqs, float), n_cycles=n_cycles,
+        x[None, None, :], sfreq=fs, freqs=freqs, n_cycles=n_cycles,
         output="power", verbose=False,
     )[0, 0]
     return p / fs
+
+
+def tfr_invalid(mask: np.ndarray, fs: float, freqs: np.ndarray, n_cycles: float = 7) -> np.ndarray:
+    """Bool ``(n_freqs, n_samples)``: True where Morlet power is contaminated.
+
+    Masked samples dilated by n_cycles/(2 f) s at each frequency f, plus the first
+    and last n_cycles/(2 f) s of the clip.
+    """
+    mask = np.asarray(mask, bool)
+    freqs = np.asarray(freqs, float)
+    n = mask.size
+    idx = np.flatnonzero(mask)
+    csum = np.concatenate([[0], np.cumsum(mask.astype(np.int64))])
+    out = np.zeros((freqs.size, n), bool)
+    pos = np.arange(n)
+    for i, f in enumerate(freqs):
+        h = int(np.ceil(n_cycles / (2.0 * f) * fs))
+        lo = np.clip(pos - h, 0, n)
+        hi = np.clip(pos + h + 1, 0, n)
+        row = (csum[hi] - csum[lo]) > 0
+        row[:h] = True
+        if h > 0:
+            row[n - h:] = True
+        out[i] = row
+    return out
+
+
+def clip_spectrum(x, mask, fs, cfg) -> tuple[np.ndarray, np.ndarray]:
+    """Welch PSD using ``welch.win_s``, ``welch.overlap``, ``welch.window`` from cfg."""
+    w = cfg["welch"]
+    return welch_psd(x, mask, fs, win_s=w["win_s"], overlap=w["overlap"], window=w["window"])
+
+
+def clip_aperiodic(freqs, psd, frange, cfg) -> AperiodicFit:
+    """Aperiodic fit using ``aperiodic.mode``, ``peak_width_limits``, ``max_n_peaks`` from cfg."""
+    a = cfg["aperiodic"]
+    return fit_aperiodic(
+        freqs, psd, frange, mode=a["mode"],
+        peak_width_limits=tuple(a["peak_width_limits"]), max_n_peaks=a["max_n_peaks"],
+    )
+
+
+def clip_tfr(x, mask, fs, freqs, cfg) -> tuple[np.ndarray, np.ndarray]:
+    """Morlet power (PSD units) and invalid-zone mask, using ``morlet.n_cycles`` from cfg."""
+    n_cycles = cfg["morlet"]["n_cycles"]
+    return (
+        morlet_power(x, fs, freqs, n_cycles=n_cycles, mask=mask),
+        tfr_invalid(mask, fs, freqs, n_cycles=n_cycles),
+    )

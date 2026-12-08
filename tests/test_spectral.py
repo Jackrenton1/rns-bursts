@@ -101,3 +101,85 @@ def test_morlet_over_aperiodic_fit_near_one():
     r = float(np.mean(ratios))
     print("morlet/fit ratio", r)
     assert 0.7 < r < 1.4
+
+
+# ---- config wiring and masked/edge handling ----
+import inspect
+
+from rnsbursts.spectral import clip_aperiodic, clip_spectrum, clip_tfr, tfr_invalid
+
+
+def test_keyword_defaults_match_yaml(cfg):
+    d = {k: v.default for k, v in inspect.signature(welch_psd).parameters.items()}
+    assert d["win_s"] == cfg["welch"]["win_s"]
+    assert d["overlap"] == cfg["welch"]["overlap"]
+    assert d["window"] == cfg["welch"]["window"]
+    d = {k: v.default for k, v in inspect.signature(fit_aperiodic).parameters.items()}
+    assert d["mode"] == cfg["aperiodic"]["mode"]
+    assert tuple(d["peak_width_limits"]) == tuple(cfg["aperiodic"]["peak_width_limits"])
+    assert d["max_n_peaks"] == cfg["aperiodic"]["max_n_peaks"]
+    d = {k: v.default for k, v in inspect.signature(morlet_power).parameters.items()}
+    assert d["n_cycles"] == cfg["morlet"]["n_cycles"]
+
+
+def test_config_changes_output(cfg):
+    x = np.random.default_rng(3).standard_normal(250 * 60)
+    m = np.zeros(x.size, bool)
+    f2, _ = clip_spectrum(x, m, 250, cfg)
+    cfg["welch"]["win_s"] = 4.0
+    f4, _ = clip_spectrum(x, m, 250, cfg)
+    assert f2[1] == pytest.approx(0.5) and f4[1] == pytest.approx(0.25)
+    p7, _ = clip_tfr(x[:3000], m[:3000], 250, np.array([20.0]), cfg)
+    cfg["morlet"]["n_cycles"] = 3
+    p3, inv3 = clip_tfr(x[:3000], m[:3000], 250, np.array([20.0]), cfg)
+    assert not np.allclose(p7, p3)
+    assert inv3[0, :19].all() and not inv3[0, 40:60].any()  # 3/(2*20)=75 ms = 19 samples
+
+
+def test_clip_aperiodic_uses_cfg_mode(cfg):
+    f = np.linspace(1, 100, 400)
+    p = 10 ** (1.0 - np.log10(20 + f**2))
+    assert clip_aperiodic(f, p, (3, 80), cfg).knee is None
+    cfg["aperiodic"]["mode"] = "knee"
+    assert clip_aperiodic(f, p, (3, 80), cfg).knee is not None
+
+
+@pytest.mark.parametrize("f0", [10.0, 40.0])
+def test_tfr_invalid_zone_width(f0):
+    fs, n = 250, 2500
+    mask = np.zeros(n, bool)
+    mask[1000:1010] = True
+    inv = tfr_invalid(mask, fs, np.array([f0]), 7)[0]
+    h = int(np.ceil(7 / (2 * f0) * fs))
+    assert inv[:h].all() and not inv[h]
+    assert inv[n - h:].all() and not inv[n - h - 1]
+    assert inv[1000 - h] and not inv[1000 - h - 1]
+    assert inv[1009 + h] and not inv[1009 + h + 1]
+
+
+def test_morlet_masked_spike_confined_to_invalid_zone():
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal(2500)
+    mask = np.zeros(2500, bool)
+    mask[1200:1240] = True
+    x2 = x.copy()
+    x2[1220] += 1e4
+    freqs = np.array([10.0, 20.0, 40.0])
+    a = morlet_power(x, 250, freqs, mask=mask)
+    b = morlet_power(x2, 250, freqs, mask=mask)
+    assert np.isfinite(b).all()
+    inv = tfr_invalid(mask, 250, freqs, 7)
+    np.testing.assert_allclose(b[~inv], a[~inv], rtol=0.01)
+    xn = x2.copy()
+    xn[mask] = np.nan
+    assert np.isfinite(morlet_power(xn, 250, freqs, mask=mask)).all()
+
+
+def test_morlet_wavelet_longer_than_signal():
+    with pytest.raises(ValueError, match="longer than"):
+        morlet_power(np.zeros(100), 250, np.array([5.0]))
+
+
+def test_aperiodic_psd_rejects_nonpositive_freq():
+    with pytest.raises(ValueError):
+        AperiodicFit(1.0, 1.0, None).psd(np.array([0.0, 1.0]))

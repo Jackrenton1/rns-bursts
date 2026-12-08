@@ -20,6 +20,8 @@ welch:
   window: hann
 aperiodic:
   mode: fixed
+  peak_width_limits: [1.0, 12.0]
+  max_n_peaks: 6
 bursts:
   k: null
   min_cycles: 3
