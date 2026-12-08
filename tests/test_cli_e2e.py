@@ -36,6 +36,8 @@ PLANTED_DAY_RATE = 0.1  # SyntheticSource default beta_rate_per_s (planted burst
 
 # ----------------------------------------------------------------------------- helpers
 
+_DROP = object()  # _validation(..., key=_DROP) removes the key
+
 class StubSource:
     """A non-synthetic adapter stand-in: the gate must stop before it is ever read."""
 
@@ -55,9 +57,13 @@ class StubSource:
         return None
 
 
-def _write_cfg(path: Path, k=K, **overrides) -> Path:
+def _write_cfg(path: Path, k=K, k_calibration_clips=20, **overrides) -> Path:
     raw = yaml.safe_load((ROOT / "config" / "default.yaml").read_text())
     raw["bursts"]["k"] = k
+    if k_calibration_clips is None:
+        raw["bursts"].pop("k_calibration_clips", None)
+    else:
+        raw["bursts"]["k_calibration_clips"] = k_calibration_clips
     for dotted, value in overrides.items():
         cur = raw
         *head, last = dotted.split("__")
@@ -69,9 +75,13 @@ def _write_cfg(path: Path, k=K, **overrides) -> Path:
 
 
 def _validation(out: Path, cfg: dict, **changes) -> Path:
-    rec = {"config_hash": config_hash(cfg), "k": cfg["bursts"]["k"], "passed": True, "rows": [],
-           "A90": 3.5, "code_version": "0.1.0", "timestamp": "2026-12-08T00:00:00+00:00"}
+    rec = {"config_hash": config_hash(cfg), "k": cfg["bursts"]["k"], "passed": True,
+           "rows": [{"test": "false_rate", "passed": True}, {"test": "detection_floor", "passed": True}],
+           "A90": 3.5, "code_version": "0.1.0", "timestamp": "2026-12-08T00:00:00+00:00",
+           "settings": {"seed": 1, "n_clips_per_condition": 20, "n_recovery_clips": 40}}
     rec.update(changes)
+    for key in [k for k, v in changes.items() if v is _DROP]:
+        del rec[key]
     out.mkdir(parents=True, exist_ok=True)
     p = out / "validation.json"
     p.write_text(json.dumps(rec))
@@ -148,6 +158,95 @@ def test_gate_accepts_matching_validation(tmp_path):
     cfg = load_config(c)
     _validation(tmp_path, cfg)
     assert cli.check_validation(tmp_path, cfg) is not None
+
+
+def _refusal(tmp_path, capsys, cfg_kw=None, **change) -> str:
+    c = _write_cfg(tmp_path / "c.yaml", **(cfg_kw or {}))
+    out = tmp_path / "o"
+    _validation(out, load_config(c), **change)
+    rc = cli.main(["run", "--config", str(c), "--source", "stub", "--out", str(out)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "refusing to run" in err
+    assert not (out / "features.parquet").exists()
+    return err
+
+
+@pytest.mark.parametrize("settings, needle", [
+    ({"seed": 1, "n_clips_per_condition": 2, "n_recovery_clips": 40},
+     "n_clips_per_condition=2 < validation.min_calibration_clips (20)"),
+    ({"seed": 1, "n_clips_per_condition": 20, "n_recovery_clips": 2},
+     "n_recovery_clips=2 < validation.min_recovery_clips (40)"),
+    ({"seed": 1}, "n_clips_per_condition not recorded"),
+])
+def test_gate_refuses_small_validation(tmp_path, capsys, stub_adapter, settings, needle):
+    assert needle in _refusal(tmp_path, capsys, settings=settings)
+
+
+@pytest.mark.parametrize("kc, needle", [
+    (None, "bursts.k_calibration_clips is missing"),
+    (5, "bursts.k_calibration_clips=5 < validation.min_calibration_clips (20)"),
+])
+def test_gate_refuses_small_calibration(tmp_path, capsys, stub_adapter, kc, needle):
+    assert needle in _refusal(tmp_path, capsys, cfg_kw={"k_calibration_clips": kc})
+
+
+def test_gate_minimums_come_from_config(tmp_path, stub_adapter):
+    c = _write_cfg(tmp_path / "c.yaml", k_calibration_clips=5, validation__min_calibration_clips=5,
+                   validation__min_recovery_clips=10)
+    cfg = load_config(c)
+    _validation(tmp_path, cfg, settings={"n_clips_per_condition": 5, "n_recovery_clips": 10})
+    assert cli.check_validation(tmp_path, cfg)["passed"] is True
+
+
+@pytest.mark.parametrize("change, needle", [
+    ({"rows": []}, "no acceptance rows"),
+    ({"rows": [{"test": "false_rate", "passed": True}, {"test": "onset_error", "passed": False}]},
+     "acceptance rows not passed: onset_error"),
+    ({"A90": _DROP}, "no A90"),
+    ({"A90": None}, "no A90"),
+    ({"timestamp": _DROP}, "no timestamp"),
+])
+def test_gate_rechecks_rows_and_fields(tmp_path, capsys, stub_adapter, change, needle):
+    assert needle in _refusal(tmp_path, capsys, **change)
+
+
+@pytest.mark.parametrize("payload", ["[1, 2]", "\"passed\"", "null"])
+def test_gate_rejects_non_object_json(tmp_path, payload):
+    cfg = load_config(_write_cfg(tmp_path / "c.yaml"))
+    (tmp_path / "validation.json").write_text(payload)
+    with pytest.raises(cli.CLIError, match="not a JSON object"):
+        cli.check_validation(tmp_path, cfg)
+
+
+class _ListSource:
+    def __init__(self, clips):
+        self._clips = clips
+
+    def clips(self):
+        yield from self._clips
+
+    def events(self):
+        return None
+
+    def seizure_labels(self):
+        return None
+
+    def programming(self):
+        return None
+
+
+def test_run_refuses_clip_ids_shared_across_patients(tmp_path, capsys, monkeypatch):
+    from rnsbursts.io.synthetic import make_clip
+    clips = [make_clip(np.random.default_rng(i), exponent=1.5, dur_s=5, n_channels=1, patient=p,
+                       clip_id=cid)[0]
+             for i, (p, cid) in enumerate([("A", "c1"), ("B", "c1"), ("A", "c2"), ("B", "c3")])]
+    monkeypatch.setitem(cli.ADAPTERS, "synthetic", lambda **_: _ListSource(clips))
+    c = _write_cfg(tmp_path / "c.yaml")
+    out = tmp_path / "o"
+    rc = cli.main(["run", "--config", str(c), "--source", "synthetic", "--out", str(out)])
+    err = capsys.readouterr().err
+    assert rc == 2 and "more than one patient" in err and "c1 (2 patients)" in err
+    assert not (out / "features.parquet").exists()
 
 
 def test_gate_rejects_unreadable_validation(tmp_path):
@@ -237,6 +336,17 @@ def test_e2e_calibration_outputs(e2e):
     assert (cal["k"] == cal["band"].map(k)).all()
     rec = json.loads((e2e["cfg_dir"] / "run_record_calibration.json").read_text())
     assert rec["k"] == k and rec["n_clips_per_condition"] == E2E_CAL_CLIPS
+    assert cfg["bursts"]["k_calibration_clips"] == E2E_CAL_CLIPS
+
+
+@pytest.mark.slow
+def test_e2e_small_validation_would_not_open_the_gate(e2e):
+    """The e2e's reduced validation is fine for synthetic data but must not admit a real source."""
+    with pytest.raises(cli.CLIError) as ei:
+        cli.check_validation(e2e["out"], load_config(e2e["cal"]))
+    msg = str(ei.value)
+    assert f"n_clips_per_condition={E2E_VAL_CLIPS} < validation.min_calibration_clips (20)" in msg
+    assert f"k_calibration_clips={E2E_CAL_CLIPS} < validation.min_calibration_clips (20)" in msg
 
 
 @pytest.mark.slow

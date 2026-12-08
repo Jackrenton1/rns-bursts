@@ -302,6 +302,8 @@ def test_r_location_interaction_per_location_headline_epochs_and_slot(tmp_path):
     assert np.allclose(ne["p_bh"], bh_adjust(ne["p"]))
     assert any(t.startswith("epoch") for t in est.index)
     assert res["slot"]["engine"] == "glmmTMB"
+    assert res["slot"]["family_choice"]["family"] == "nbinom2"   # theta 3 slot data
+    assert res["slot"]["model"] == "slot_nb"
     assert res["slot"]["estimates"].term.str.startswith("slot").any()
     assert set(a.patient) == set(d["night_patients"])
 
@@ -428,7 +430,8 @@ def test_fallback_marks_nonconvergence_from_warning():
 
 # ---------------------------------------------------------------- family choice (controller ruling)
 
-FAMILY_KEYS = {"family", "reason", "aic_nb", "aic_poisson", "theta", "pdHess_nb"}
+FAMILY_KEYS = {"family", "reason", "aic_nb", "aic_poisson", "theta", "pdHess_nb",
+               "dispersion_p_poisson"}
 
 
 @needs_r
@@ -472,14 +475,116 @@ def test_family_choice_poisson_keeps_location_headline_logic(tmp_path):
 
 def test_family_choice_rule():
     nb = dict(pdHess=True, sigma=3.0, aic=100.0)
-    po = dict(pdHess=True, aic=150.0)
+    po = dict(pdHess=True, aic=150.0, dispersion_p=0.4)
     assert rm.choose_family(nb, po)["family"] == "nbinom2"
-    assert rm.choose_family(dict(nb, pdHess=False), po)["family"] == "poisson"
     assert rm.choose_family(dict(nb, sigma=2e3), po)["family"] == "poisson"
     assert rm.choose_family(nb, dict(po, aic=101.9))["family"] == "poisson"
     assert rm.choose_family(nb, dict(po, aic=102.1))["family"] == "nbinom2"
     assert rm.choose_family(nb, dict(po, error="boom"))["family"] == "nbinom2"
-    assert rm.choose_family(dict(nb, pdHess=False), dict(po, error="boom"))["family"] == "nbinom2"
+    fc = rm.choose_family(dict(error="nb boom"), po)                       # M-8: failed != non-PD
+    assert fc["family"] == "poisson" and fc["reason"].startswith("NB fit failed: nb boom")
+    assert rm.choose_family(nb, po)["dispersion_p_poisson"] == 0.4
+
+
+def test_family_choice_nonpd_branch_both_outcomes():
+    nonpd = dict(pdHess=False, sigma=2e7, aic=None)
+    ok = rm.choose_family(nonpd, dict(pdHess=True, aic=150.0, dispersion_p=0.30))
+    assert ok["family"] == "poisson" and "non-positive-definite" in ok["reason"]
+    rej = rm.choose_family(nonpd, dict(pdHess=True, aic=150.0, dispersion_p=0.01))
+    assert rej["family"] == "nbinom2" and rm.NB_NONPD_REJECTED in rej["reason"]
+    assert rej["dispersion_p_poisson"] == 0.01
+    assert rm.choose_family(nonpd, dict(pdHess=True, aic=150.0))["family"] == "nbinom2"  # no p
+
+
+def _diags(**errors):
+    names = ["primary_nb", "primary_nb_pooled", "primary_poisson", "primary_poisson_pooled"]
+    d = {n: dict(pdHess=True, sigma=2e3 if "nb" in n else 1.0, aic=100.0, dispersion_p=0.5)
+         for n in names}  # theta 2e3 -> Poisson
+    for n, e in errors.items():
+        d[n] = {"error": e}
+    return d
+
+
+def test_pick_family_falls_back_when_pooled_fails():
+    nb, po = ["primary_nb", "primary_nb_pooled"], ["primary_poisson", "primary_poisson_pooled"]
+    fc, names, msgs = rm._pick_family(_diags(), "primary", nb, po)
+    assert fc["family"] == "poisson" and names == po and msgs == []
+    fc, names, msgs = rm._pick_family(_diags(primary_poisson_pooled="singular"), "primary", nb, po)
+    assert fc["family"] == "nbinom2" and names == nb
+    assert len(msgs) == 1 and "primary_poisson_pooled failed" in msgs[0] and "using nbinom2" in msgs[0]
+    with pytest.raises(RuntimeError, match="no family has all its models"):
+        rm._pick_family(_diags(primary_poisson_pooled="x", primary_nb_pooled="y"), "primary", nb, po)
+    with pytest.raises(RuntimeError, match="both the NB and the Poisson model failed"):
+        rm._pick_family(_diags(primary_poisson="x", primary_nb="y"), "primary", nb, po)
+
+
+def test_pick_family_warns_when_nonpd_nb_kept():
+    d = {"slot_nb": dict(pdHess=False, sigma=5.0, aic=None),
+         "slot_poisson": dict(pdHess=True, aic=99.0, dispersion_p=0.001)}
+    fc, names, msgs = rm._pick_family(d, "slot", ["slot_nb"], ["slot_poisson"])
+    assert fc["family"] == "nbinom2" and names == ["slot_nb"]
+    assert msgs == [f"slot: {rm.NB_NONPD_REJECTED}"]
+
+
+def _force_nb_nonpd(monkeypatch):
+    real = rm._run_r
+
+    def patched(data, specs, cfg):
+        out = real(data, specs, cfg)
+        out["models"]["primary_nb"]["pdHess"] = False
+        return out
+    monkeypatch.setattr(rm, "_run_r", patched)
+
+
+@needs_r
+def test_nonpd_nb_on_overdispersed_keeps_nb_and_warns(tmp_path, monkeypatch):
+    _force_nb_nonpd(monkeypatch)
+    # theta 1.5: clearly overdispersed. (DHARMa's unconditional dispersion test is conservative:
+    # at theta 3 with 8 x 2 x 40 rows its Poisson p was 0.28, so the rule would take Poisson.)
+    md = simulate(n_patients=8, n_channels=4, n_clips=60, seed=11, theta=1.5)
+    with pytest.warns(UserWarning, match="Poisson rejected by dispersion test"):
+        res = run_models(md, tmp_path, CFG)
+    fc = res["diagnostics"]["family_choice"]
+    assert fc["family"] == "nbinom2" and fc["dispersion_p_poisson"] < 0.05
+    assert res["estimates"].query("term == 'night'").model.item() == "primary_nb"
+
+
+@needs_r
+def test_nonpd_nb_on_equidispersed_chooses_poisson(tmp_path, monkeypatch):
+    _force_nb_nonpd(monkeypatch)
+    md = simulate(n_patients=8, n_channels=2, n_clips=40, seed=12, poisson=True)
+    res = run_models(md, tmp_path, CFG)
+    fc = res["diagnostics"]["family_choice"]
+    assert fc["family"] == "poisson" and "non-positive-definite" in fc["reason"]
+    assert fc["dispersion_p_poisson"] >= 0.05
+    assert res["estimates"].query("term == 'night'").model.item() == "primary_poisson"
+
+
+@needs_r
+def test_failed_poisson_pooled_falls_back_to_nb_headline(tmp_path, monkeypatch):
+    real = rm._run_r
+
+    def patched(data, specs, cfg):
+        out = real(data, specs, cfg)
+        out["models"]["primary_poisson_pooled"] = {"family": "poisson", "error": "forced", "terms": []}
+        return out
+    monkeypatch.setattr(rm, "_run_r", patched)
+    md = simulate(n_patients=8, n_channels=2, n_clips=40, seed=5, locations=list(LOC_RR), poisson=True)
+    with pytest.warns(UserWarning, match="using nbinom2"):
+        res = run_models(md, tmp_path, CFG)
+    assert res["diagnostics"]["family_choice"]["family"] == "nbinom2"
+    night = res["estimates"].query("term == 'night'")
+    assert night.model.item() == "primary_nb_pooled" and np.isfinite(night.rate_ratio.item())
+
+
+@needs_r
+def test_slot_family_choice(tmp_path):
+    s = simulate(n_patients=6, n_channels=2, n_clips=40, seed=13, design="slot", poisson=True)
+    res = run_models(s, tmp_path, CFG)
+    fc = res["slot"]["family_choice"]
+    assert set(fc) == FAMILY_KEYS and fc["family"] == "poisson"
+    assert res["slot"]["model"] == "slot_poisson"
+    assert res["slot"]["estimates"].model.unique().tolist() == ["slot_poisson"]
 
 
 def test_fallback_records_family_choice(fallback_result):

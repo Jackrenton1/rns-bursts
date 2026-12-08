@@ -30,9 +30,12 @@ statsmodels GEE and every output says so (`engine: statsmodels_fallback`).
 The deployment artefact is a packed conda environment built from a lock file:
 
 1. On a **connected** linux-64 machine with conda, `conda-lock` and `conda-pack`:
-   `scripts/build_offline_bundle.sh dist/`. This writes `environment.lock.yml` (the explicit
-   linux-64 lock; commit it), `dist/rnsbursts-env-linux-64.tar.gz` (the whole environment,
-   Python and R included), the `rnsbursts` wheel, `INSTALL_OFFLINE.txt` and `SHA256SUMS`.
+   `scripts/build_offline_bundle.sh dist/`. This writes `environment.lock.yml` (the conda-lock
+   unified lock for linux-64, conda and pip packages; commit it), `conda-linux-64.lock` (an
+   `@EXPLICIT` file rendered from it, for `conda create --file`; conda packages only, the pip
+   packages are in the unified lock and the packed environment), `dist/rnsbursts-env-linux-64.tar.gz`
+   (the whole environment, Python and R included), the `rnsbursts` wheel, `INSTALL_OFFLINE.txt` and
+   `SHA256SUMS`.
 2. Copy `dist/` to the workstation, then:
 
    ```bash
@@ -48,7 +51,7 @@ conda-forge availability of `specparam` and `pactools` was not verified (`enviro
 them with pip, inside the same environment). Do a dry run of the bundle on a spare linux-64
 machine before relying on it at the RNI.
 
-`environment.lock.yml` is **not** in the repository yet: conda-lock was not available where this
+`environment.lock.yml` (and `conda-linux-64.lock`) is **not** in the repository yet: conda-lock was not available where this
 release was built, so it must be generated on a conda machine by the script above (a hand-written
 lock would be a fabrication). Until then the pinned versions the test suite passed with are in
 `requirements.lock.txt` (Python packages; frozen on Python 3.13 in the build sandbox, so it must be
@@ -106,7 +109,12 @@ terminal. Bursts weaker than A90 x k_beta times the background are detected only
 **Validation gate.** For any source other than `synthetic`, `run` refuses to start unless
 `RESULTS/validation.json` exists, says `passed: true`, and its `config_hash` and `k` equal those of
 the config given to `run`. Any edit to the config after validation changes its hash, so validate
-again. The error names what is missing or mismatched.
+again. Every acceptance row must have passed, and `A90` and `timestamp` must be recorded. The gate
+also enforces sample sizes set in the config (and therefore in its hash): `validate --n-clips` and
+the k calibration's `--n-clips` (recorded by `calibrate` as `bursts.k_calibration_clips`) must be at
+least `validation.min_calibration_clips` (20), and `validate --n-recovery-clips` at least
+`validation.min_recovery_clips` (40). There is no override flag. The error names every problem.
+`run` also refuses a source whose clip ids are not unique across patients.
 
 Sources are registered in `rnsbursts.cli.ADAPTERS`. Only `synthetic` exists; the RNI adapter is
 written once a de-identified sample export is available. `--source-config` is a YAML mapping of
@@ -138,7 +146,7 @@ clips -> figures.
 | `audit_sensitivity.csv`, `models_sensitivity.json`, `sensitivity/` | the same for the 1 h / 1 h peri-ictal window (`--sensitivity`) |
 | `coupling.csv` | phase-amplitude coupling per channel (and across leads where locations are known), gated by the filter settings |
 | `pretrigger.csv` | descriptive per patient x trigger x band summary of the first 30 s of non-scheduled clips (no inference) |
-| `figures/` | `rate_by_hour`, `night_forest`, `example_clip_most_beta_bursts`, `ap_exponent`, `comodulograms` |
+| `figures/` | `rate_by_hour`, `night_forest`, `example_clip_most_beta_bursts`, `ap_exponent`, `coupling_summary` (comodulograms) |
 | `run_record_*.json` | one per stage: `features`, `exclusion`, `stats`, `coupling`, `pretrigger`, `figures`, `run` (the last also records the source, its options and the validation record used) |
 
 ## Interpreting effect sizes
@@ -151,10 +159,14 @@ the stated floor A90 are detected only partly (`sensitivity_curve.csv`). With tr
 ratio R, sensitivity s and floor f, the detected ratio is (s·r·R + f)/(s·r + f), which lies between
 1 and R. Reported night effects are therefore conservative: a detected ratio of 1.3 is compatible
 with a larger true change. In the synthetic end-to-end test, a planted ratio of 1.5 is detected as 1.34 (predicted 1.33 from the
-measured floor and sensitivity). The primary count model is a Poisson GLMM when overdispersion
-is negligible (NB Hessian not positive definite, theta > 1000, or AIC_Poisson <= AIC_NB + 2) and a
-negative binomial GLMM otherwise. The choice and its reason are in
-`stats_diagnostics.json` → `family_choice`.
+measured floor and sensitivity). Each count model (primary, and the slot model) is fitted as a
+negative binomial and as a Poisson GLMM. Poisson is used when overdispersion is negligible: the NB
+fit failed; or its Hessian is not positive definite and the Poisson DHARMa dispersion test gives
+p >= 0.05 (if p < 0.05 the NB is kept with a warning); or theta > 1000; or AIC_Poisson <= AIC_NB + 2.
+Otherwise the NB is used. The choice and its reason are in `stats_diagnostics.json` →
+`family_choice` (slot model: `models.json` → `slot.family_choice`). The DHARMa dispersion test
+used here is conservative (unconditional simulations), so a mildly overdispersed data set can pass
+it.
 
 ## Tests
 

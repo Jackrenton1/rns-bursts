@@ -131,6 +131,7 @@ def cmd_calibrate(args) -> int:
 
     raw = yaml.safe_load(Path(args.config).read_text())
     raw["bursts"]["k"] = {b: float(v) for b, v in k.items()}
+    raw["bursts"]["k_calibration_clips"] = int(args.n_clips)
     header = (f"# Written by `rnsbursts calibrate` {__version__} from {Path(args.config).name} "
               f"(n_clips={args.n_clips}, seed={args.seed}). bursts.k is frozen: do not edit.\n")
     cal_path = out / "calibrated.yaml"
@@ -180,30 +181,75 @@ def cmd_validate(args) -> int:
 
 # ------------------------------------------------------------------------------ run
 
+DEFAULT_MIN_CALIBRATION_CLIPS = 20
+DEFAULT_MIN_RECOVERY_CLIPS = 40
+
+
+def _min_clips(cfg: dict) -> tuple[int, int]:
+    v = cfg.get("validation") or {}
+    return (int(v.get("min_calibration_clips", DEFAULT_MIN_CALIBRATION_CLIPS)),
+            int(v.get("min_recovery_clips", DEFAULT_MIN_RECOVERY_CLIPS)))
+
+
 def check_validation(out: Path, cfg: dict) -> dict:
-    """The validation gate for non-synthetic sources: ``<out>/validation.json`` must exist, say
-    ``passed: true`` and carry this config's hash and k. Returns the record; raises CLIError naming
-    what is missing or mismatched."""
+    """The validation gate for non-synthetic sources. ``<out>/validation.json`` must be a JSON object
+    with ``passed: true``, a non-empty ``rows`` list whose every row passed, ``A90`` and
+    ``timestamp``, this config's hash and k, and sample sizes at least the config's
+    ``validation.min_calibration_clips`` (false-rate clips per condition) and
+    ``validation.min_recovery_clips``; the config's ``bursts.k_calibration_clips`` must be at least
+    ``min_calibration_clips``. There is no override. Returns the record; raises CLIError naming
+    every problem found."""
     path = Path(out) / "validation.json"
-    fix = (f"run `rnsbursts validate --config <this config> --out {out}` and get every row to pass "
-           f"before analysing patient data")
+    fix = (f"run `rnsbursts validate --config <this config> --out {out}` at the required sample "
+           f"sizes and get every row to pass before analysing patient data")
     if not path.exists():
         raise CLIError(f"refusing to run on a non-synthetic source: {path} not found; {fix}")
     try:
         rec = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise CLIError(f"refusing to run: cannot read {path} ({e}); {fix}") from e
+    if not isinstance(rec, dict):
+        raise CLIError(f"refusing to run: {path} is not a JSON object (got {type(rec).__name__}); {fix}")
     problems = []
     if rec.get("passed") is not True:
         problems.append("the recorded validation did not pass")
+    rows = rec.get("rows")
+    if not isinstance(rows, list) or not rows:
+        problems.append("it records no acceptance rows")
+    else:
+        failed = [str(r.get("test", "?")) if isinstance(r, dict) else "?" for r in rows
+                  if not (isinstance(r, dict) and r.get("passed") is True)]
+        if failed:
+            problems.append(f"acceptance rows not passed: {', '.join(failed)}")
+    for key in ("A90", "timestamp"):
+        if rec.get(key) is None:
+            problems.append(f"it has no {key}")
     want_hash = config_hash(cfg)
     if rec.get("config_hash") != want_hash:
         problems.append(f"config_hash differs (validated {rec.get('config_hash')}, current {want_hash})")
     k_now, k_val = cfg["bursts"].get("k") or {}, rec.get("k") or {}
+    if not isinstance(k_val, dict):
+        k_val = {}
     if k_now != k_val:
         bands = sorted(b for b in set(k_now) | set(k_val) if k_now.get(b) != k_val.get(b))
         problems.append("k differs for " + ", ".join(
             f"{b} (validated {k_val.get(b)}, current {k_now.get(b)})" for b in bands))
+    min_cal, min_rec = _min_clips(cfg)
+    settings = rec.get("settings") if isinstance(rec.get("settings"), dict) else {}
+    for key, minimum, cfg_key in (("n_clips_per_condition", min_cal, "min_calibration_clips"),
+                                  ("n_recovery_clips", min_rec, "min_recovery_clips")):
+        n = settings.get(key)
+        if not isinstance(n, int) or isinstance(n, bool):
+            problems.append(f"validation {key} not recorded")
+        elif n < minimum:
+            problems.append(f"validation used {key}={n} < validation.{cfg_key} ({minimum})")
+    kc = cfg["bursts"].get("k_calibration_clips")
+    if not isinstance(kc, int) or isinstance(kc, bool):
+        problems.append("the config's bursts.k_calibration_clips is missing: k must come from "
+                        "`rnsbursts calibrate` (which records it)")
+    elif kc < min_cal:
+        problems.append(f"k was calibrated with bursts.k_calibration_clips={kc} < "
+                        f"validation.min_calibration_clips ({min_cal}); recalibrate")
     if problems:
         raise CLIError(f"refusing to run on a non-synthetic source: {path}: " + "; ".join(problems)
                        + f"; {fix}")
@@ -211,6 +257,23 @@ def check_validation(out: Path, cfg: dict) -> dict:
         log.warning("validation.json was written by code version %s; this is %s",
                     rec.get("code_version"), __version__)
     return rec
+
+
+def check_clip_ids(clips: pd.DataFrame, n_examples: int = 5) -> None:
+    """Refuse a clip table whose clip ids are not unique: ids shared by several patients (the
+    analysis joins on clip id) or repeated within a patient."""
+    per = clips.groupby("clip_id")["patient"].agg(["nunique", "size"])
+    cross = per[per["nunique"] > 1]
+    if len(cross):
+        ex = ", ".join(f"{cid} ({n} patients)" for cid, n in cross["nunique"].head(n_examples).items())
+        raise CLIError(f"clip ids must be unique across patients: {len(cross)} clip id(s) appear "
+                       f"under more than one patient, e.g. {ex}; make the adapter prefix ids with "
+                       f"the patient key")
+    dup = per[per["size"] > 1]
+    if len(dup):
+        ex = ", ".join(f"{cid} (x{n})" for cid, n in dup["size"].head(n_examples).items())
+        raise CLIError(f"clip ids must be unique: {len(dup)} clip id(s) repeat within a patient, "
+                       f"e.g. {ex}")
 
 
 def clip_table(source: ClipSource) -> pd.DataFrame:
@@ -316,11 +379,13 @@ def cmd_run(args) -> int:
     tz, dh, fmt = cfg["timezone"], tuple(cfg["day_hours"]), args.fig_format
     pi = cfg["periictal"]
 
+    clips = clip_table(source)
+    check_clip_ids(clips)
+
     log.info("features")
     features = build_feature_table(source, cfg, k, out)
 
-    log.info("clip table, seizures, peri-ictal exclusion, epochs, audit")
-    clips = clip_table(source)
+    log.info("seizures, peri-ictal exclusion, epochs, audit")
     ex = _exclusion(source, clips, cfg, pi["before_h"], pi["after_h"])
     ex["audit"].to_csv(out / "audit.csv")
     write_run_record(out, cfg, "exclusion", extra={

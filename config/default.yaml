@@ -28,6 +28,7 @@ aperiodic:
   max_n_peaks: 6
 bursts:
   k: null                    # per-band thresholds set by `rnsbursts calibrate`: mapping {band: k}, e.g. {beta: 5.5, low_gamma: 5.75, low_gamma_narrow: 5.25}
+  k_calibration_clips: null  # clips per condition the calibration used (written by `rnsbursts calibrate`)
   min_cycles: 3
   max_false_rate_per_s: 0.05
   method: aperiodic           # aperiodic | percentile | envelope (alternatives: sensitivity only)
@@ -76,3 +77,6 @@ coupling:
   alpha: 0.05              # figure marker threshold on raw p_surrogate (descriptive, not a test)
 descriptive:
   pretrigger_s: 30         # non-scheduled clips: analyse the first this-many seconds
+validation:                # minimum sample sizes the gate demands before `rnsbursts run` reads real data
+  min_calibration_clips: 20  # bursts.k_calibration_clips and validate --n-clips must be >= this
+  min_recovery_clips: 40     # validate --n-recovery-clips must be >= this

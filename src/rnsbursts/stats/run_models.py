@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 R_SCRIPT = Path(__file__).with_name("models.R")
 NIGHT_MODELS = ("primary", "duration", "aperiodic")      # BH family: night term of each
 _LOG_LINK = {"primary_nb", "primary_nb_pooled", "primary_poisson", "primary_poisson_pooled",
-             "duration_gamma", "slot_nb",
+             "duration_gamma", "slot_nb", "slot_poisson",
              "primary_gee_nb", "primary_gee_nb_pooled", "duration_gee_gamma", "slot_gee_nb"}
 _R_COLUMNS = ["subset", "patient", "channel", "location", "epoch", "slot", "night", "usable_s",
               "burst_count", "dur_mean_s", "ap_exponent"]
@@ -329,34 +329,30 @@ def _model_diag(m: dict) -> dict:
 
 def _r_specs(night: dict | None, slot: dict | None) -> list[dict]:
     """Model specs for models.R. With an eligible location x night interaction the primary model
-    carries it (per-location effects, LRT against the pooled form) and ``primary_nb_pooled`` is
-    the no-interaction model; secondaries always use the no-interaction form."""
+    carries it (per-location effects, LRT against the pooled form) and ``primary_<family>_pooled``
+    is the no-interaction model; secondaries always use the no-interaction form. Every count model
+    is fitted as NB and as Poisson (both with DHARMa checks); none is individually required:
+    ``_fit_r`` needs at least one family to fit (``choose_family``)."""
     specs = []
     if night is not None:
         loc = night["terms"]["location"]
-        base = dict(subset="day_night")
-        specs.append(dict(base, name="primary_nb", fixed=night["fixed"], response="burst_count",
-                          family="nbinom2", offset=True, required=True, dharma=True,
-                          per_location=loc, fixed_reduced=night["pooled"] if loc else None))
-        if loc:
-            specs.append(dict(base, name="primary_nb_pooled", fixed=night["pooled"],
-                              response="burst_count", family="nbinom2", offset=True,
-                              required=True, dharma=True))
-        specs.append(dict(base, name="primary_poisson", fixed=night["fixed"], response="burst_count",
-                          family="poisson", offset=True, dharma=True, per_location=loc,
-                          fixed_reduced=night["pooled"] if loc else None))
-        if loc:
-            specs.append(dict(base, name="primary_poisson_pooled", fixed=night["pooled"],
-                              response="burst_count", family="poisson", offset=True))
+        base = dict(subset="day_night", response="burst_count", offset=True, dharma=True)
+        for fam, tag in (("nbinom2", "nb"), ("poisson", "poisson")):
+            specs.append(dict(base, name=f"primary_{tag}", fixed=night["fixed"], family=fam,
+                              per_location=loc, fixed_reduced=night["pooled"] if loc else None))
+            if loc:
+                specs.append(dict(base, name=f"primary_{tag}_pooled", fixed=night["pooled"],
+                                  family=fam))
         specs += [
-            dict(base, name="duration_gamma", fixed=night["pooled"], response="dur_mean_s",
-                 family="gamma_log", rows="count_pos"),
-            dict(base, name="aperiodic_gaussian", fixed=night["pooled"], response="ap_exponent",
-                 family="gaussian", rows="ap_finite"),
+            dict(subset="day_night", name="duration_gamma", fixed=night["pooled"],
+                 response="dur_mean_s", family="gamma_log", rows="count_pos"),
+            dict(subset="day_night", name="aperiodic_gaussian", fixed=night["pooled"],
+                 response="ap_exponent", family="gaussian", rows="ap_finite"),
         ]
     if slot is not None:
-        specs.append(dict(name="slot_nb", subset="slot", fixed=slot["fixed"], response="burst_count",
-                          family="nbinom2", offset=True, required=True, dharma=True))
+        for fam, tag in (("nbinom2", "nb"), ("poisson", "poisson")):
+            specs.append(dict(name=f"slot_{tag}", subset="slot", fixed=slot["fixed"],
+                              response="burst_count", family=fam, offset=True, dharma=True))
     for s in specs:
         s.setdefault("rows", "all")
     return specs
@@ -364,9 +360,10 @@ def _r_specs(night: dict | None, slot: dict | None) -> list[dict]:
 
 _R_ROLES = {"primary": "primary_nb", "primary_pooled": "primary_nb_pooled",
             "duration": "duration_gamma", "aperiodic": "aperiodic_gaussian", "slot": "slot_nb"}
-_R_ROLES_POISSON = dict(_R_ROLES, primary="primary_poisson", primary_pooled="primary_poisson_pooled")
 THETA_MAX = 1e3        # NB2 theta above this: overdispersion negligible
 AIC_MARGIN = 2.0       # Poisson kept unless the NB improves AIC by more than this
+DISPERSION_ALPHA = 0.05  # NB non-PD: Poisson accepted only if its DHARMa dispersion p >= this
+NB_NONPD_REJECTED = "NB Hessian not positive definite; Poisson rejected by dispersion test"
 
 
 def _finite(v) -> float | None:
@@ -378,17 +375,31 @@ def _finite(v) -> float | None:
 
 
 def choose_family(nb: dict, po: dict) -> dict:
-    """Spec 5.7 family rule for the primary count model, from the ``primary_nb`` and
-    ``primary_poisson`` diagnostics: Poisson if the NB fit is not pdHess, or its theta (glmmTMB
-    ``sigma``) > ``THETA_MAX``, or AIC_Poisson <= AIC_NB + ``AIC_MARGIN``; otherwise NB. A failed
-    Poisson fit keeps the NB. Returns ``{family, reason, aic_nb, aic_poisson, theta, pdHess_nb}``."""
+    """Spec 5.7 family rule for a count model, from the NB and Poisson fits' diagnostics.
+
+    In order: NB fit failed -> Poisson; Poisson fit failed -> NB; NB Hessian not positive
+    definite -> Poisson only if the Poisson DHARMa dispersion p >= ``DISPERSION_ALPHA`` (a non-PD
+    NB is often a near-zero random-effect variance, not theta -> inf), else NB (warned by the
+    caller); NB theta (glmmTMB ``sigma``) > ``THETA_MAX`` -> Poisson; AIC_Poisson <= AIC_NB +
+    ``AIC_MARGIN`` -> Poisson; else NB. Returns ``{family, reason, aic_nb, aic_poisson, theta,
+    pdHess_nb, dispersion_p_poisson}``."""
+    disp = _finite(po.get("dispersion_p"))
     aic_nb, aic_po, theta = _finite(nb.get("aic")), _finite(po.get("aic")), _finite(nb.get("sigma"))
     pd_nb = bool(nb.get("pdHess"))
-    rec = {"aic_nb": aic_nb, "aic_poisson": aic_po, "theta": theta, "pdHess_nb": pd_nb}
-    if po.get("error") or not po:
+    rec = {"aic_nb": aic_nb, "aic_poisson": aic_po, "theta": theta, "pdHess_nb": pd_nb,
+           "dispersion_p_poisson": disp}
+    if not nb or nb.get("error"):
+        return dict(rec, family="poisson", reason=f"NB fit failed: {nb.get('error', 'missing')}")
+    if not po or po.get("error"):
         return dict(rec, family="nbinom2", reason=f"Poisson fit failed: {po.get('error', 'missing')}")
     if not pd_nb:
-        return dict(rec, family="poisson", reason="NB fit has a non-positive-definite Hessian")
+        if disp is not None and disp >= DISPERSION_ALPHA:
+            return dict(rec, family="poisson", reason=(
+                f"NB fit has a non-positive-definite Hessian; Poisson dispersion p {disp:.3g} >= "
+                f"{DISPERSION_ALPHA:g}"))
+        return dict(rec, family="nbinom2", reason=(
+            f"{NB_NONPD_REJECTED} (p {disp if disp is None else format(disp, '.3g')} < "
+            f"{DISPERSION_ALPHA:g} or unavailable)"))
     if theta is not None and theta > THETA_MAX:
         return dict(rec, family="poisson", reason=f"NB theta {theta:.3g} > {THETA_MAX:g}: "
                                                   f"overdispersion negligible")
@@ -401,6 +412,40 @@ def choose_family(nb: dict, po: dict) -> dict:
     return dict(rec, family="nbinom2", reason="AIC unavailable; NB kept")
 
 
+def _ok(diags: dict, name: str) -> bool:
+    d = diags.get(name)
+    return d is not None and not d.get("error")
+
+
+def _pick_family(diags: dict, label: str, nb_names: list[str], po_names: list[str]
+                 ) -> tuple[dict, list[str], list[str]]:
+    """``choose_family`` on ``nb_names[0]`` vs ``po_names[0]``, then make sure every model the
+    chosen family needs (e.g. its pooled companion) fitted; if not, switch to the other family
+    (warned). Raises RuntimeError when neither family can supply the models. Returns
+    (family_choice, chosen model names, warning messages)."""
+    msgs = []
+    if not _ok(diags, nb_names[0]) and not _ok(diags, po_names[0]):
+        raise RuntimeError(f"{label}: both the NB and the Poisson model failed: "
+                           f"NB: {diags.get(nb_names[0], {}).get('error')}; "
+                           f"Poisson: {diags.get(po_names[0], {}).get('error')}")
+    fc = choose_family(diags.get(nb_names[0], {}), diags.get(po_names[0], {}))
+    if fc["family"] == "nbinom2" and not fc["pdHess_nb"]:
+        msgs.append(f"{label}: {NB_NONPD_REJECTED}")
+    names, other = (po_names, nb_names) if fc["family"] == "poisson" else (nb_names, po_names)
+    bad = [n for n in names if not _ok(diags, n)]
+    if bad:
+        if not all(_ok(diags, n) for n in other):
+            raise RuntimeError(f"{label}: no family has all its models: {bad} failed and "
+                               f"{[n for n in other if not _ok(diags, n)]} failed")
+        alt = "nbinom2" if fc["family"] == "poisson" else "poisson"
+        why = "; ".join(f"{n}: {diags.get(n, {}).get('error', 'missing')}" for n in bad)
+        msg = f"{label}: {fc['family']} chosen but {', '.join(bad)} failed ({why}); using {alt}"
+        msgs.append(msg)
+        fc = dict(fc, family=alt, reason=f"{fc['reason']}; {msg}")
+        names = other
+    return fc, names, msgs
+
+
 def _fit_r(data: pd.DataFrame, night: dict | None, slot: dict | None, cfg: dict) -> dict:
     out = _run_r(data, _r_specs(night, slot), cfg)
     frames, diags = {}, {}
@@ -411,15 +456,26 @@ def _fit_r(data: pd.DataFrame, night: dict | None, slot: dict | None, cfg: dict)
         if m.get("error"):
             warnings.warn(f"R model {name} failed: {m['error']}")
     versions = {k: out.get(k) for k in ("r_version", "glmmTMB_version", "DHARMa_version")}
-    fit = {"frames": frames, "diags": diags, "versions": versions, "roles": _R_ROLES,
-           "interaction_test": None, "family_choice": None}
+    roles = dict(_R_ROLES)
+    fit = {"frames": frames, "diags": diags, "versions": versions, "roles": roles,
+           "interaction_test": None, "family_choice": None, "slot_family_choice": None,
+           "warnings": []}
     if night is not None:
-        fc = choose_family(diags.get("primary_nb", {}), diags.get("primary_poisson", {}))
-        primary = "primary_poisson" if fc["family"] == "poisson" else "primary_nb"
-        fit["roles"] = _R_ROLES_POISSON if fc["family"] == "poisson" else _R_ROLES
+        loc = night["terms"]["location"]
+        suffix = ["", "_pooled"] if loc else [""]
+        fc, names, msgs = _pick_family(diags, "primary", [f"primary_nb{x}" for x in suffix],
+                                       [f"primary_poisson{x}" for x in suffix])
+        roles["primary"] = names[0]
+        roles["primary_pooled"] = names[1] if loc else f"{names[0]}_pooled"  # unused without loc
         fit["family_choice"] = fc
-        lrt = diags.get(primary, {}).get("lrt")
-        fit["interaction_test"] = dict(lrt, method="likelihood-ratio", model=primary) if lrt else None
+        fit["warnings"] += msgs
+        lrt = diags.get(names[0], {}).get("lrt")
+        fit["interaction_test"] = dict(lrt, method="likelihood-ratio", model=names[0]) if lrt else None
+    if slot is not None:
+        fc, names, msgs = _pick_family(diags, "slot", ["slot_nb"], ["slot_poisson"])
+        roles["slot"] = names[0]
+        fit["slot_family_choice"] = fc
+        fit["warnings"] += msgs
     return fit
 
 
@@ -541,6 +597,9 @@ def _fit_statsmodels(data: pd.DataFrame, night: dict | None, slot: dict | None) 
 # ------------------------------------------------------------------ run_models
 
 HEADLINE_ALPHA = 0.05
+_FALLBACK_FAMILY = {"family": "nbinom2", "reason": "statsmodels fallback: NB2 GEE only, no Poisson "
+                                                  "comparison", "aic_nb": None, "aic_poisson": None,
+                    "theta": None, "pdHess_nb": None, "dispersion_p_poisson": None}
 
 
 def _night_rows(frame: pd.DataFrame, terms: list[str]) -> pd.DataFrame:
@@ -615,11 +674,14 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
     row from the no-interaction model), else "per_location" (``night@<location>`` rows). Without
     one -> "pooled". Secondary models use the no-interaction form.
 
-    Family (glmmTMB engine, spec 5.7, ``choose_family``): the primary count model is Poisson when
-    the NB fit is not pdHess, or theta > 1e3, or AIC_Poisson <= AIC_NB + 2; otherwise NB. The
-    chosen family's models (``primary_poisson[_pooled]`` or ``primary_nb[_pooled]``) carry the
-    headline, the location LRT and the BH family; ``diagnostics["family_choice"]`` records
-    ``family, reason, aic_nb, aic_poisson, theta, pdHess_nb``. The fallback is NB GEE only.
+    Family (glmmTMB engine, spec 5.7, ``choose_family``): each count model (primary, slot) is
+    fitted as NB and as Poisson; Poisson is chosen when the NB fit failed, or the NB Hessian is not
+    positive definite and the Poisson DHARMa dispersion p >= 0.05 (otherwise NB, warned), or theta
+    > 1e3, or AIC_Poisson <= AIC_NB + 2; else NB. If a model the chosen family needs (its pooled
+    companion) failed, the other family is used (warned); if neither family fits, RuntimeError.
+    The chosen family's models carry the headline, the location LRT and the BH family;
+    ``diagnostics["family_choice"]`` (and ``result["slot"]["family_choice"]``) record ``family,
+    reason, aic_nb, aic_poisson, theta, pdHess_nb, dispersion_p_poisson``. The fallback is NB GEE.
 
     Returns ``engine``, ``engine_reason``, ``estimates`` (headline model terms; headline night
     rows carry ``p_bh``), ``night_effects`` (headline primary night row(s), duration and aperiodic
@@ -711,9 +773,8 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
         frames["permutation_sign_flip"] = estimates.copy()
         diagnostics["headline"] = {"choice": "pooled", "lrt_p": None, "alpha": HEADLINE_ALPHA,
                                    "reason": "permutation engine (no location model)"}
-        diagnostics["family_choice"] = {"family": None, "reason": "permutation engine (no count model)",
-                                        "aic_nb": None, "aic_poisson": None, "theta": None,
-                                        "pdHess_nb": None}
+        diagnostics["family_choice"] = dict(_FALLBACK_FAMILY, family=None,
+                                            reason="permutation engine (no count model)")
 
     mixed_night = night_spec if engine in ("glmmTMB", "statsmodels_fallback") else None
     if mixed_night is not None or slot_spec is not None:
@@ -737,11 +798,11 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
         versions = fit["versions"]
         diagnostics["versions"] = versions
         roles = fit["roles"]
+        for msg in fit.get("warnings", []):
+            warnings.warn(msg)
+            diagnostics.setdefault("warnings", []).append(msg)
         if mixed_night is not None:
-            diagnostics["family_choice"] = fit.get("family_choice") or {
-                "family": "nbinom2", "reason": "statsmodels fallback: NB2 GEE only, no Poisson "
-                                               "comparison", "aic_nb": None, "aic_poisson": None,
-                "theta": None, "pdHess_nb": None}
+            diagnostics["family_choice"] = fit.get("family_choice") or _FALLBACK_FAMILY
             headline, estimates, primary_rows = _headline(fit, mixed_night["terms"])
             diagnostics["headline"] = headline
             if headline.get("test"):
@@ -766,6 +827,8 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
                                                "poisson": po.get("dispersion_p")}
         if slot_spec is not None:
             slot_result = {"engine": mixed_engine, "terms": slot_spec["terms"],
+                           "family_choice": fit.get("slot_family_choice") or _FALLBACK_FAMILY,
+                           "model": roles["slot"],
                            "estimates": fit["frames"][roles["slot"]],
                            "diagnostics": model_diags[roles["slot"]]}
         else:
@@ -790,7 +853,7 @@ def run_models(model_data: pd.DataFrame, out_dir: Path, cfg: dict) -> dict:
 
     slot_engine = slot_result.get("engine")
     eng_col = all_estimates["model"].map(
-        lambda m: slot_engine if m in ("slot_nb", "slot_gee_nb") else engine)
+        lambda m: slot_engine if m in ("slot_nb", "slot_poisson", "slot_gee_nb") else engine)
     all_estimates.assign(engine=eng_col.to_numpy()).to_csv(out_dir / "stats_estimates.csv", index=False)
     night_effects.assign(engine=engine).to_csv(out_dir / "stats_night_effects.csv", index=False)
     (out_dir / "stats_diagnostics.json").write_text(json.dumps(
