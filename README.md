@@ -42,13 +42,18 @@ The deployment artefact is a packed conda environment built from a lock file:
    rnsbursts --version
    ```
 
+**The offline path is untested.** conda, conda-lock and conda-pack were not available where this
+release was built, so `scripts/build_offline_bundle.sh` has only been syntax-checked, and
+conda-forge availability of `specparam` and `pactools` was not verified (`environment.yml` installs
+them with pip, inside the same environment). Do a dry run of the bundle on a spare linux-64
+machine before relying on it at the RNI.
+
 `environment.lock.yml` is **not** in the repository yet: conda-lock was not available where this
 release was built, so it must be generated on a conda machine by the script above (a hand-written
 lock would be a fabrication). Until then the pinned versions the test suite passed with are in
-`requirements.lock.txt` (Python packages; pins for Python 3.13, the build sandbox) and
-`r-packages.txt` (R 4.3.3, glmmTMB 1.1.8, DHARMa 0.5.1, jsonlite 1.8.8). If conda-forge lacks
-`specparam` or `pactools` for the platform, move them to a `pip:` subsection of `environment.yml`
-before locking; conda-lock and conda-pack carry pip packages too.
+`requirements.lock.txt` (Python packages; frozen on Python 3.13 in the build sandbox, so it must be
+regenerated on the Python 3.11 target) and `r-packages.txt` (R 4.3.3, glmmTMB 1.1.8, DHARMa 0.5.1,
+jsonlite 1.8.8). conda-lock and conda-pack also carry the `pip:` packages.
 
 The run record takes the code version from `src/rnsbursts/_version.py` (0.1.0), so git is not
 needed on the workstation.
@@ -136,9 +141,20 @@ clips -> figures.
 | `figures/` | `rate_by_hour`, `night_forest`, `example_clip_most_beta_bursts`, `ap_exponent`, `comodulograms` |
 | `run_record_*.json` | one per stage: `features`, `exclusion`, `stats`, `coupling`, `pretrigger`, `figures`, `run` (the last also records the source, its options and the validation record used) |
 
-The night effect is a rate ratio of **detected** bursts. Detected rates include the false-burst
-floor, which does not change between day and night, and miss part of the bursts below A90, so the
-detected ratio is pulled towards 1 relative to the true rate ratio of the underlying bursts.
+## Interpreting effect sizes
+
+Night effects are rate ratios of **detected** bursts. Two things pull a detected-burst rate ratio
+towards 1 relative to the ratio of the underlying bursts. First, detected rates include a constant
+false-burst floor (at most 0.05/s per band by calibration; its measured value per filter setting
+is in `false_rates.csv`) that does not change between night and day. Second, bursts weaker than
+the stated floor A90 are detected only partly (`sensitivity_curve.csv`). With true rate r, night
+ratio R, sensitivity s and floor f, the detected ratio is (s·r·R + f)/(s·r + f), which lies between
+1 and R. Reported night effects are therefore conservative: a detected ratio of 1.3 is compatible
+with a larger true change. In the synthetic end-to-end test, a planted ratio of 1.5 is detected as 1.34 (predicted 1.33 from the
+measured floor and sensitivity). The primary count model is a Poisson GLMM when overdispersion
+is negligible (NB Hessian not positive definite, theta > 1000, or AIC_Poisson <= AIC_NB + 2) and a
+negative binomial GLMM otherwise. The choice and its reason are in
+`stats_diagnostics.json` → `family_choice`.
 
 ## Tests
 

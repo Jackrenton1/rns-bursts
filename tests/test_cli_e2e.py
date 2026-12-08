@@ -31,6 +31,7 @@ E2E_CAL_CLIPS = 2
 E2E_VAL_CLIPS = 2
 E2E_RECOVERY_CLIPS = 40
 PLANTED_RR = 1.5
+PLANTED_DAY_RATE = 0.1  # SyntheticSource default beta_rate_per_s (planted bursts/s per channel)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -278,6 +279,9 @@ def test_e2e_models_json(e2e):
     assert m["engine"] in ("glmmTMB", "statsmodels_fallback")
     assert m["periictal"] == {"before_h": 2, "after_h": 6}
     assert m["seizure_source"] == "labels"
+    fc = m["diagnostics"]["family_choice"]
+    assert fc["family"] == "poisson"  # synthetic counts are equidispersed (spec 5.7 family rule)
+    assert m["night_primary"][0]["fitted_model"] == "primary_poisson"
     assert {"estimates", "night_effects", "diagnostics"} <= set(m["paths"])
     assert "all_estimates" not in m and "estimates" not in m
     prim = [r for r in m["night_primary"] if r["term"] == "night"]
@@ -314,15 +318,38 @@ def test_e2e_night_effect_detected(e2e):
     assert len(rows) and (rows["rr_ci_low"] > 1.0).all()
 
 
+def predicted_attenuated_rr(out: Path, planted_day_rate: float = PLANTED_DAY_RATE,
+                            planted_rr: float = PLANTED_RR, lowpass_hz: float = 90,
+                            highpass_hz: float = 4) -> dict:
+    """Night/day ratio of DETECTED beta bursts expected when the planted ratio is ``planted_rr``.
+
+    Detected rate = s * planted rate + f, with f the beta false-burst floor (the acceptance run's
+    measured false rate for the source's lp/hp, pooled over exponents: ``false_rates.csv``) and s
+    the detection sensitivity for the generator's bursts, s = (D - f) / planted_day_rate, D the
+    detected day rate of the run's scheduled beta rows. The floor does not scale with night, so
+    RR_det = (s * planted_day_rate * planted_rr + f) / (s * planted_day_rate + f).
+    """
+    fr = pd.read_csv(out / "false_rates.csv")
+    fr = fr[(fr["band"] == "beta") & (fr["lowpass_hz"] == lowpass_hz) & (fr["highpass_hz"] == highpass_hz)]
+    f = fr["n_bursts"].sum() / fr["valid_s"].sum()
+    feat = pd.read_parquet(out / "features.parquet")
+    day = feat[(feat["band"] == "beta") & (feat["trigger"] == "scheduled") & ~feat["night"].astype(bool)]
+    d = day["burst_count"].sum() / day["usable_s"].sum()
+    s = (d - f) / planted_day_rate
+    rr = (s * planted_day_rate * planted_rr + f) / (s * planted_day_rate + f)
+    return dict(false_floor=f, day_rate=d, sensitivity=s, rr=rr)
+
+
 @pytest.mark.slow
-@pytest.mark.xfail(strict=True, reason=(
-    "Task 12 concerns, reported to the controller (not a silent loosening): (1) the detected-burst "
-    "rate ratio is attenuated by the false-burst floor and by bursts below A90 (seed 3: Poisson "
-    "GLMM 1.337, 95% CI 1.287-1.388; NB the same when it returns a CI; expected attenuated ratio "
-    "1.32-1.37); (2) on these equidispersed synthetic counts the headline NB GLMM has theta -> inf "
-    "and a non-positive-definite Hessian (flagged unreliable); its CI was missing in 1 of 2 runs. "
-    "strict=True: remove this mark once ruled on."))
-def test_e2e_night_ci_contains_planted(e2e):
+def test_e2e_night_ci_contains_predicted_attenuated_ratio(e2e):
+    """The planted 1.5 is attenuated toward 1 by the false-burst floor and by sensitivity below A90;
+    the headline CI must contain the ratio predicted from the run's own measured floor."""
     rr, lo, hi = _night_rr(e2e)
+    pred = predicted_attenuated_rr(e2e["out"])
+    print(f"night RR {rr:.3f} ({lo:.3f}-{hi:.3f}); predicted attenuated {pred['rr']:.3f} "
+          f"(floor {pred['false_floor']:.4f}/s, day rate {pred['day_rate']:.4f}/s, "
+          f"sensitivity {pred['sensitivity']:.3f}); planted {PLANTED_RR}")
+    assert 0 < pred["sensitivity"] <= 1
+    assert 1.0 < pred["rr"] < PLANTED_RR
     assert lo is not None and hi is not None, f"headline night RR {rr} has no CI"
-    assert lo <= PLANTED_RR <= hi, f"RR {rr:.3f} ({lo:.3f}-{hi:.3f}) excludes planted {PLANTED_RR}"
+    assert lo <= pred["rr"] <= hi

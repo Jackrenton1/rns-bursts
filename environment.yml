@@ -8,8 +8,6 @@ dependencies:
   - scipy
   - pandas
   - mne
-  - specparam
-  - pactools
   - pyarrow
   - pyyaml
   - statsmodels
@@ -18,3 +16,8 @@ dependencies:
   - r-glmmtmb
   - r-dharma
   - r-jsonlite
+  - pip
+  - pip:
+      # conda-forge availability for linux-64 not verified: installed with pip into the same env
+      - specparam==2.0.0rc7   # the version tested (2.x API)
+      - pactools==0.3.1

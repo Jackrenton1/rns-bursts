@@ -21,8 +21,9 @@ TRUE_RR = 1.5
 
 def simulate(n_patients=10, n_channels=4, n_clips=80, theta=3.0, rr=TRUE_RR, seed=0,
              locations=None, epochs_per_patient=1, design="day_night", loc_rr=None,
-             settings_unknown=False):
-    """Model-ready rows: NB counts with patient and channel random intercepts.
+             settings_unknown=False, poisson=False):
+    """Model-ready rows: NB counts (Poisson counts if ``poisson``) with patient and channel random
+    intercepts.
 
     log mu = log(usable_s) + b0 + log(rr) * night + u_p + v_c(p); u ~ N(0, 0.5^2), v ~ N(0, 0.3^2);
     usable_s ~ U(60, 90); NB2 with size theta. Durations Gamma (shape 4, mean 0.15 s, no night
@@ -42,7 +43,7 @@ def simulate(n_patients=10, n_channels=4, n_clips=80, theta=3.0, rr=TRUE_RR, see
                 night = int(k % 2)
                 usable = rng.uniform(60, 90)
                 mu = usable * np.exp(b0 + np.log(prr) * night + u + v)
-                count = rng.negative_binomial(theta, theta / (theta + mu))
+                count = rng.poisson(mu) if poisson else rng.negative_binomial(theta, theta / (theta + mu))
                 dur = rng.gamma(4.0, 0.15 / 4.0) if count > 0 else np.nan
                 rows.append(dict(
                     patient=f"P{p}", clip_id=f"P{p}_{k:04d}", channel=f"ch{c}", location=loc,
@@ -423,3 +424,64 @@ def test_fallback_marks_nonconvergence_from_warning():
         return rm._terms_frame("primary_gee_nb", []), {}
     _, diag = rm._sm_fit("primary_gee_nb", fn)
     assert diag["converged"] is False and "convergence" in diag["warnings"][0]
+
+
+# ---------------------------------------------------------------- family choice (controller ruling)
+
+FAMILY_KEYS = {"family", "reason", "aic_nb", "aic_poisson", "theta", "pdHess_nb"}
+
+
+@needs_r
+def test_family_choice_nb_on_overdispersed(r_result):
+    fc = r_result["diagnostics"]["family_choice"]
+    assert set(fc) == FAMILY_KEYS
+    assert fc["family"] == "nbinom2" and fc["pdHess_nb"] is True
+    assert fc["aic_poisson"] > fc["aic_nb"] + 2 and 1.5 < fc["theta"] < 6
+    assert r_result["estimates"].model.unique().tolist() == ["primary_nb"]
+    assert r_result["night_effects"].query("model == 'primary'").fitted_model.item() == "primary_nb"
+
+
+@needs_r
+def test_family_choice_poisson_on_equidispersed(tmp_path):
+    md = simulate(n_patients=8, n_channels=2, n_clips=40, seed=7, poisson=True)
+    res = run_models(md, tmp_path, CFG)
+    fc = res["diagnostics"]["family_choice"]
+    assert set(fc) == FAMILY_KEYS and fc["family"] == "poisson"
+    assert fc["reason"]  # pdHess, theta or AIC rule, whichever fired first
+    night = res["estimates"].query("term == 'night'")
+    assert night.model.item() == "primary_poisson"
+    assert night.rr_ci_low.item() < TRUE_RR < night.rr_ci_high.item()
+    ne = res["night_effects"]
+    assert ne.query("model == 'primary'").fitted_model.item() == "primary_poisson"
+    assert np.allclose(ne["p_bh"], bh_adjust(ne["p"]))
+    assert res["estimates"].query("term == 'night'").p_bh.item() == ne.query("model == 'primary'").p_bh.item()
+    rec = json.loads((tmp_path / "stats_diagnostics.json").read_text())
+    assert rec["family_choice"]["family"] == "poisson"
+
+
+@needs_r
+def test_family_choice_poisson_keeps_location_headline_logic(tmp_path):
+    md = simulate(n_patients=8, n_channels=2, n_clips=40, seed=5, locations=list(LOC_RR),
+                  poisson=True)
+    res = run_models(md, tmp_path, CFG)
+    assert res["diagnostics"]["family_choice"]["family"] == "poisson"
+    h = res["diagnostics"]["headline"]
+    assert h["choice"] == "pooled" and h["lrt_p"] >= 0.05
+    assert res["estimates"].query("term == 'night'").model.item() == "primary_poisson_pooled"
+
+
+def test_family_choice_rule():
+    nb = dict(pdHess=True, sigma=3.0, aic=100.0)
+    po = dict(pdHess=True, aic=150.0)
+    assert rm.choose_family(nb, po)["family"] == "nbinom2"
+    assert rm.choose_family(dict(nb, pdHess=False), po)["family"] == "poisson"
+    assert rm.choose_family(dict(nb, sigma=2e3), po)["family"] == "poisson"
+    assert rm.choose_family(nb, dict(po, aic=101.9))["family"] == "poisson"
+    assert rm.choose_family(nb, dict(po, aic=102.1))["family"] == "nbinom2"
+    assert rm.choose_family(nb, dict(po, error="boom"))["family"] == "nbinom2"
+    assert rm.choose_family(dict(nb, pdHess=False), dict(po, error="boom"))["family"] == "nbinom2"
+
+
+def test_fallback_records_family_choice(fallback_result):
+    fc = fallback_result["diagnostics"]["family_choice"]
+    assert set(fc) == FAMILY_KEYS and fc["family"] == "nbinom2" and "fallback" in fc["reason"]

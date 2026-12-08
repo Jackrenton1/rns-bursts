@@ -1,8 +1,9 @@
 # Runtime Python dependencies of rnsbursts 0.1.0 and their transitive requirements, pinned to the
 # versions the test suite passed with (Python 3.13.18, linux x86_64). Generated from the installed
 # package metadata (pip freeze restricted to the runtime closure; pytest and tooling excluded).
-# NOTE: these pins are for Python 3.13 (the build sandbox); environment.yml targets Python 3.11 and
-# its conda lock resolves its own versions. Use this file only with a matching Python.
+# WARNING: frozen on Python 3.13 in a build sandbox (no conda there). environment.yml targets
+# Python 3.11: regenerate this file on the 3.11 target before using it (several pins, e.g.
+# numpy 2.5 / pandas 3.0, may not install on 3.11). Use it only with a matching Python.
 # The conda lock (environment.lock.yml) is the deployment artefact; this file is the pip fallback:
 #   pip download -r requirements.lock.txt -d wheels/   (online)  then
 #   pip install --no-index --find-links wheels/ -r requirements.lock.txt   (offline)
