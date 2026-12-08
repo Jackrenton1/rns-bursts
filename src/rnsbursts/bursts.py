@@ -19,9 +19,11 @@ recognised and rejected instead of being cut at the band edge and counted.
 
 Calibration (spec 5.5, 5.9)
 ---------------------------
-``k`` is the smallest value on ``K_GRID`` (2.0-20.0 by 0.25) whose worst-case false-burst rate,
-over pure 1/f clips with exponents {1.0, 1.5, 2.0, 2.5} x low-pass {60, 90, 120} x high-pass 4
-and every band of each setting's ``band_plan``, is <= ``bursts.max_false_rate_per_s``. Each
+``k`` is per band (``{"beta": .., "low_gamma": .., "low_gamma_narrow": ..}``; spec: "0.05 false
+bursts per second per band"): for each band, the smallest value on ``K_GRID`` (2.0-20.0 by
+0.25) whose worst-case false-burst rate over the conditions where that band exists is <=
+``bursts.max_false_rate_per_s``. Conditions: pure 1/f clips with exponents
+{1.0, 1.5, 2.0, 2.5} x low-pass {60, 90, 120} x high-pass 4, each with its ``band_plan``. Each
 clip x channel goes through the production path (QC mask, Welch, aperiodic fit over the usable
 range, Morlet power, invalid zones). The count is evaluated at *every* grid k (no monotonicity
 assumption): the Morlet power is computed once per channel and all grid values are scored on
@@ -300,11 +302,12 @@ def prepare_channel(x: np.ndarray, fs: float, filters: FilterSettings, cfg: dict
     return out
 
 
-def channel_bursts(prep: ChannelTFR, cfg: dict, k: float,
+def channel_bursts(prep: ChannelTFR, cfg: dict, k: float | dict[str, float],
                    channel: str = "") -> dict[str, tuple[list[Burst], float]]:
     """``{band: (bursts, valid_s)}`` for a prepared channel, by ``bursts.method``.
 
-    ``aperiodic`` uses ``k``; ``percentile`` uses ``bursts.percentile``; ``envelope`` uses
+    ``aperiodic`` uses ``k[band]`` (a per-band mapping, as calibrated) or one scalar ``k`` for
+    every band; ``percentile`` uses ``bursts.percentile``; ``envelope`` uses
     ``bursts.envelope_k`` (amplitude multiple of the median; not calibrated). ``valid_s`` is the
     method's own valid time for the band. A dropped channel returns ``{}``.
     """
@@ -316,8 +319,9 @@ def channel_bursts(prep: ChannelTFR, cfg: dict, k: float,
     out = {}
     for name, band in prep.bands.items():
         if method == "aperiodic":
+            kb = k[name] if isinstance(k, dict) else k
             found = detect_bursts(prep.power, prep.freqs, prep.ap_psd, prep.invalid, prep.fs,
-                                  band, k, mc, channel, name)
+                                  band, kb, mc, channel, name)
         elif method == "percentile":
             found = detect_bursts_percentile(prep.power, prep.freqs, prep.invalid, prep.fs, band,
                                              b["percentile"], mc, channel, name)
@@ -389,17 +393,20 @@ def calibration_table(cfg: dict, seed: int = 0, n_clips_per_condition: int = 20,
     return pd.DataFrame(rows)
 
 
-def k_from_table(table: pd.DataFrame, cfg: dict) -> float:
-    """Smallest k whose worst-case rate over conditions and bands is <= the configured limit."""
+def k_from_table(table: pd.DataFrame, cfg: dict) -> dict[str, float]:
+    """Per band: smallest k whose worst-case rate over that band's conditions is <= the limit."""
     limit = cfg["bursts"]["max_false_rate_per_s"]
-    worst = table.groupby("k")["rate_per_s"].max()
-    ok = worst[worst <= limit]
-    if ok.empty:
-        raise ValueError(f"no k on the grid reaches a false rate <= {limit}/s "
-                         f"(lowest worst-case {worst.min():.4f}/s)")
-    return float(ok.index.min())
+    out = {}
+    for band, g in table.groupby("band"):
+        worst = g.groupby("k")["rate_per_s"].max()
+        ok = worst[worst <= limit]
+        if ok.empty:
+            raise ValueError(f"no k on the grid reaches a false rate <= {limit}/s for {band} "
+                             f"(lowest worst-case {worst.min():.4f}/s)")
+        out[str(band)] = float(ok.index.min())
+    return out
 
 
-def calibrate_k(cfg: dict, seed: int = 0, n_clips_per_condition: int = 20) -> float:
-    """Calibrated burst threshold k (see module docstring)."""
+def calibrate_k(cfg: dict, seed: int = 0, n_clips_per_condition: int = 20) -> dict[str, float]:
+    """Calibrated per-band burst thresholds ``{band: k}`` (see module docstring)."""
     return k_from_table(calibration_table(cfg, seed, n_clips_per_condition), cfg)

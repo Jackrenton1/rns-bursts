@@ -44,6 +44,13 @@ def validate_config(cfg: dict) -> dict:
                          f"allowed {sorted(ALLOWED_HIGHPASS)}")
     if cfg["aperiodic"].get("mode") not in APERIODIC_MODES:
         raise ValueError(f"config: aperiodic.mode must be one of {sorted(APERIODIC_MODES)}")
+    k = cfg["bursts"].get("k")
+    if k is not None:
+        if not isinstance(k, dict) or not k:
+            raise ValueError("config: bursts.k must be null or a mapping {band: k} of positive numbers")
+        for band, v in k.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+                raise ValueError(f"config: bursts.k.{band} must be a positive number, got {v!r}")
     if not cfg["fs"] > 0:
         raise ValueError("config: fs must be positive")
     if len(cfg["day_hours"]) != 2:

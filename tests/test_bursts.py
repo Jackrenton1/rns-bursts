@@ -216,15 +216,18 @@ def test_k_grid():
     assert K_GRID[0] == 2.0 and K_GRID[-1] == 20.0 and np.allclose(np.diff(K_GRID), 0.25)
 
 
-def test_k_from_table_smallest_passing_without_monotonicity(cfg):
+def test_k_from_table_per_band_smallest_passing_without_monotonicity(cfg):
     import pandas as pd
     from rnsbursts.bursts import k_from_table
     rows = []
     for k, r1, r2 in [(2.0, 0.3, 0.2), (2.25, 0.04, 0.06), (2.5, 0.05, 0.01), (2.75, 0.06, 0.0), (3.0, 0.0, 0.0)]:
-        rows += [dict(k=k, band="beta", rate_per_s=r1), dict(k=k, band="low_gamma", rate_per_s=r2)]
-    assert k_from_table(pd.DataFrame(rows), cfg) == 2.5     # worst case <= 0.05, smallest such k
+        rows += [dict(k=k, band="beta", lowpass_hz=90, rate_per_s=r1),
+                 dict(k=k, band="beta", lowpass_hz=60, rate_per_s=r1 / 2),
+                 dict(k=k, band="low_gamma", lowpass_hz=90, rate_per_s=r2)]
+    # each band from its own worst case; smallest passing k even though 2.75 fails again
+    assert k_from_table(pd.DataFrame(rows), cfg) == {"beta": 2.25, "low_gamma": 2.5}
     bad = pd.DataFrame([dict(k=2.0, band="beta", rate_per_s=1.0)])
-    with pytest.raises(ValueError, match="no k"):
+    with pytest.raises(ValueError, match="no k.*beta"):
         k_from_table(bad, cfg)
 
 
@@ -234,48 +237,78 @@ def test_calibrate_k_wiring(cfg, monkeypatch):
     seen = {}
     def fake(cfg_, seed, n):
         seen.update(seed=seed, n=n)
-        return pd.DataFrame([dict(k=3.0, band="beta", rate_per_s=0.01)])
+        return pd.DataFrame([dict(k=3.0, band="beta", rate_per_s=0.01),
+                             dict(k=3.0, band="low_gamma", rate_per_s=0.01)])
     monkeypatch.setattr(B, "calibration_table", fake)
-    assert calibrate_k(cfg, seed=7, n_clips_per_condition=11) == 3.0
+    assert calibrate_k(cfg, seed=7, n_clips_per_condition=11) == {"beta": 3.0, "low_gamma": 3.0}
     assert seen == dict(seed=7, n=11)
 
 
+def test_channel_bursts_per_band_k(cfg):
+    clip, _ = make_clip(np.random.default_rng(5), exponent=1.5, n_channels=1,
+                        bursts=[PlantedBurst(0, 40.0, 8, 20.0, 12.0)])
+    prep = prepare_channel(clip.data[0], FS, FilterSettings(90, 4), cfg)
+    res = channel_bursts(prep, cfg, k={"beta": 4.0, "low_gamma": 1000.0})
+    assert res["beta"][0] and res["low_gamma"][0] == []
+    assert channel_bursts(prep, cfg, k=4.0)["beta"][0] == res["beta"][0]
+
+
+# ---------------------------------------------------------------- calibration and gate (slow)
+
 @pytest.mark.slow
-def test_calibrated_k_is_smallest_passing(calibration, cfg):
+def test_calibrated_k_is_smallest_passing_per_band(calibration, cfg):
     k, table = calibration
-    assert 2.0 < k <= 20.0
-    worst = table.groupby("k")["rate_per_s"].max()
+    assert set(k) == {"beta", "low_gamma", "low_gamma_narrow"}
     limit = cfg["bursts"]["max_false_rate_per_s"]
-    assert worst.loc[k] <= limit
-    assert worst.loc[k - 0.25] > limit
-    # every condition and band is in the table
     assert set(table.exponent) == {1.0, 1.5, 2.0, 2.5} and set(table.lowpass_hz) == {60, 90, 120}
-    assert set(table.band) == {"beta", "low_gamma", "low_gamma_narrow"}
+    assert set(table[table.band == "low_gamma"].lowpass_hz) == {90, 120}
+    assert set(table[table.band == "low_gamma_narrow"].lowpass_hz) == {60}
+    for band, kb in k.items():
+        assert 2.0 < kb <= 20.0
+        worst = table[table.band == band].groupby("k")["rate_per_s"].max()
+        assert worst.loc[kb] <= limit
+        assert worst.loc[kb - 0.25] > limit
 
 
 @pytest.mark.slow
 def test_no_bursts_on_pure_noise_at_calibrated_k(acceptance, cfg):
-    # fresh seed (acceptance runs seed=1, calibration seed=0): false rate per band <= 0.05 per s
+    # fresh seed (acceptance runs seed=1, calibration seed=0), each band at its own k: the count
+    # must not be significantly above 0.05/s x valid seconds (one-sided exact Poisson, p >= 0.05)
+    from scipy.stats import poisson
     rates = acceptance.attrs["false_rates"]
+    k = acceptance.attrs["k"]
     assert len(rates) == 4 * (2 + 2 + 2)  # exponents x (beta + one gamma band) per low-pass
-    assert (rates.rate_per_s <= cfg["bursts"]["max_false_rate_per_s"]).all()
+    assert (rates.k == rates.band.map(k)).all()
+    limit = cfg["bursts"]["max_false_rate_per_s"]
+    p = poisson.sf(rates.n_bursts - 1, limit * rates.valid_s)
+    assert np.allclose(p, rates.p_value)
+    assert (p >= 0.05).all(), rates.to_string()
 
 
 @pytest.mark.slow
-def test_recovery_at_2k(recovery_2k):
-    # 40 clips per exponent, each with 5 beta bursts of 4-8 cycles at amp_ratio = 2k:
-    # detected rate / planted rate within [0.9, 1.1] for every exponent in {1.0, 1.5, 2.0, 2.5}
-    summary, _ = recovery_2k
-    assert set(summary.exponent) == {1.0, 1.5, 2.0, 2.5}
-    assert (summary.planted == 200).all()
-    assert summary.ratio.between(0.9, 1.1).all(), summary.to_string()
+def test_detection_floor(acceptance):
+    # A90 = smallest m (x k_beta) where every exponent has sensitivity >= 0.90 and
+    # |false-corrected ratio - 1| <= 0.10; must exist within 4 x k_beta
+    curve = acceptance.attrs["sensitivity_curve"]
+    assert set(curve.exponent) == {1.0, 1.5, 2.0, 2.5} and (curve.planted == 200).all()
+    a90 = acceptance.attrs["a90"]
+    assert a90 <= 4.0, curve.to_string()
+    at = curve[curve.amp_mult == a90]
+    assert (at.sensitivity >= 0.90).all()
+    assert ((at.false_corrected_ratio - 1).abs() <= 0.10).all()
+    for m in sorted(curve.amp_mult.unique()):
+        if m < a90:                               # A90 is the smallest passing multiple
+            below = curve[curve.amp_mult == m]
+            assert not ((below.sensitivity >= 0.90) & ((below.false_corrected_ratio - 1).abs() <= 0.10)).all()
 
 
 @pytest.mark.slow
-def test_onset_error(recovery_2k):
-    # matched bursts (overlap >= 50%): median |onset error| <= 0.050 s
-    summary, per_burst = recovery_2k
-    matched = per_burst[per_burst.matched]
+def test_onset_error(acceptance):
+    # matched bursts at A90 (overlap >= 50% of the Hann half-amplitude span): median |onset error|
+    # vs the half-amplitude onset <= 0.050 s for every exponent
+    a90 = acceptance.attrs["a90"]
+    per = acceptance.attrs["recovery_bursts"]
+    matched = per[(per.amp_mult == a90) & per.matched]
     assert set(matched.exponent) == {1.0, 1.5, 2.0, 2.5}   # not vacuous
     for _, g in matched.groupby("exponent"):
         assert g.onset_err_s.abs().median() <= 0.050

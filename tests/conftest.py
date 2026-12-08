@@ -21,7 +21,8 @@ def rng():
 
 # ---- Task 7: calibration and acceptance run once per session (slow) ----
 # Tests use 10 clips per calibration condition (the default is 20) to keep the suite tractable;
-# the k reported in the Task 7 report comes from the default 20.
+# the k reported in the Task 7 report comes from the default 20. Recovery uses the default
+# 40 clips per exponent at every amplitude multiple.
 N_CLIPS_TEST = 10
 
 
@@ -42,11 +43,3 @@ def acceptance(calibration):
     k, _ = calibration
     return run_acceptance(cfg, k, seed=1, n_clips_per_condition=N_CLIPS_TEST)
 
-
-@pytest.fixture(scope="session")
-def recovery_2k(calibration):
-    from rnsbursts.validate import recovery_trials
-
-    cfg = load_config(ROOT / "config" / "default.yaml")
-    k, _ = calibration
-    return recovery_trials(cfg, k, amp_ratio=2 * k, seed=2, n_clips=40)

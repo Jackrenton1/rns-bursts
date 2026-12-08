@@ -78,3 +78,12 @@ def test_run_record_fields(tmp_path, cfg):
     assert rec["config_hash"] == config_hash(cfg)
     assert rec["stage"] == "test"
     assert "numpy" in rec["packages"]
+
+
+def test_bursts_k_null_or_positive_mapping(tmp_path):
+    ok = _write_modified(tmp_path, "  k: null ", "  k: {beta: 5.5, low_gamma: 6} ")
+    assert load_config(ok)["bursts"]["k"] == {"beta": 5.5, "low_gamma": 6}
+    for bad in ("  k: 5.75 ", "  k: {beta: -1} ", "  k: {beta: true} ", "  k: {beta: x} ", "  k: {} "):
+        p = _write_modified(tmp_path, "  k: null ", bad)
+        with pytest.raises(ValueError, match="bursts.k"):
+            load_config(p)
