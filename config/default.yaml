@@ -66,3 +66,9 @@ stats:
   seed: 0                   # permutation and DHARMa simulation seed
   dharma_n_sim: 250         # DHARMa simulated residuals per count model
   r_timeout_s: 1800         # Rscript wall-clock limit
+coupling:
+  n_surrogates: 200        # circular-shift surrogates per analysis
+  min_segment_s: 30        # shortest contiguous unmasked run analysed
+  seed: 0                  # surrogate shifts
+  phase_step_hz: 1         # comodulogram phase-frequency grid step
+  amp_step_hz: 2           # amplitude-frequency grid step

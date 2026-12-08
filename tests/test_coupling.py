@@ -1,0 +1,212 @@
+import dataclasses
+
+import numpy as np
+import scipy.signal
+import pandas as pd
+import pytest
+
+from rnsbursts.bandwidth import coupling_allowed, usable_range
+from rnsbursts.coupling import coupling_table, cross_pac, local_pac
+from rnsbursts.io.synthetic import SyntheticSource, make_clip
+from rnsbursts.types import ChannelInfo, Clip, FilterSettings
+
+FS = 250.0
+
+
+def _noise(seed, dur_s=60, lp=90, exponent=1.5):
+    clip, _ = make_clip(np.random.default_rng(seed), exponent=exponent, lowpass_hz=lp,
+                        dur_s=dur_s, n_channels=1)
+    return clip.data[0]
+
+
+def _bandpass(x, lo, hi):
+    sos = scipy.signal.butter(3, [lo, hi], btype="bandpass", fs=FS, output="sos")
+    return scipy.signal.sosfiltfilt(sos, x)
+
+
+def _planted(seed, dur_s=60, phase_hz=(12, 18), amp_hz=(34, 46)):
+    """Returns (phase_signal, amp_signal): a wandering 12-18 Hz rhythm and 34-46 Hz activity whose
+    amplitude is locked to that rhythm's phase, each on top of 1/f noise. The phase wanders
+    (band-passed noise, not a pure sine), so shifting one signal against the other destroys the
+    coupling, as with real data."""
+    rng = np.random.default_rng(seed)
+    n = int(dur_s * FS)
+    rhythm = _bandpass(rng.standard_normal(n), *phase_hz)
+    rhythm /= rhythm.std()
+    phi = np.angle(scipy.signal.hilbert(rhythm))
+    carrier = _bandpass(rng.standard_normal(n), *amp_hz)
+    carrier /= carrier.std()
+    base_p, base_a = _noise(seed, dur_s), _noise(seed + 1, dur_s)
+    high = carrier * (1 + np.cos(phi)) * 0.5 * base_a.std()
+    return base_p + 0.5 * base_p.std() * rhythm, base_a + high, rhythm, high
+
+
+def _coupled(seed, dur_s=60):
+    xp, xa, _, high = _planted(seed, dur_s)
+    return xp + high  # one channel carrying both the rhythm and the locked fast activity
+
+
+def test_detects_planted_coupling():
+    fs = FilterSettings(90, 4)
+    mode = coupling_allowed(fs)
+    assert mode == "beta_lowgamma"
+    x = _coupled(1)
+    res = local_pac(x, np.zeros(x.size, bool), FS, mode, n_surrogates=50, seed=0,
+                    f_high=usable_range(fs, {"rns": {"default_lowpass": 90, "default_highpass": 4},
+                                             "bands": {"gamma_cap_hz": 115}})[1])
+    assert res["mode"] == "beta_lowgamma" and res["status"] == "ok"
+    assert res["phase_band"] == (13, 30) and res["amp_band"] == (30, 80)
+    assert res["p_surrogate"] < 0.05
+    assert res["mi_peak"] >= res["mi"] > 0
+    assert 13 <= res["peak_phase_hz"] <= 30 and 30 <= res["peak_amp_hz"] <= 80
+
+
+@pytest.mark.slow
+def test_no_coupling_on_noise():
+    # Calibrated test: ~5% of pure-noise clips are expected to be significant, so >= 19 of 20 is
+    # met only ~74% of the time by chance; seeds 1000-1019 are fixed (80-seed check: 2/80 sig).
+    n_sig = 0
+    for seed in range(20):
+        x = _noise(1000 + seed)
+        res = local_pac(x, np.zeros(x.size, bool), FS, "beta_lowgamma", n_surrogates=40,
+                        seed=seed, f_high=80)
+        n_sig += res["p_surrogate"] <= 0.05
+    assert 20 - n_sig >= 19, f"{n_sig} of 20 noise seeds were significant"
+
+
+def test_off_mode_computes_nothing():
+    x = _noise(2)
+    assert local_pac(x, np.zeros(x.size, bool), FS, "off") == {"mode": "off"}
+
+
+def test_bands_chan_80_100():
+    x = _noise(3, lp=None)
+    res = local_pac(x, np.zeros(x.size, bool), FS, "chan_80_100", n_surrogates=3, seed=0)
+    assert res["phase_band"] == (5, 25) and res["amp_band"] == (80, 100)
+
+
+def test_amp_band_never_beyond_f_high():
+    x = _noise(4)
+    res = local_pac(x, np.zeros(x.size, bool), FS, "beta_lowgamma", n_surrogates=3, f_high=51)
+    assert res["amp_band"] == (30, 50)  # 2 Hz grid stops at the last point <= f_high
+
+
+def test_too_short_after_masking():
+    x = _noise(5)
+    mask = np.zeros(x.size, bool)
+    mask[::int(20 * FS)] = True  # runs of at most 20 s
+    assert local_pac(x, mask, FS, "beta_lowgamma", n_surrogates=3, f_high=50) == {
+        "mode": "beta_lowgamma", "status": "too_short"}
+
+
+def test_longest_unmasked_segment_is_used():
+    x = _noise(6, dur_s=90)
+    mask = np.zeros(x.size, bool)
+    mask[int(10 * FS):int(20 * FS)] = True  # leaves 10 s + 70 s
+    res = local_pac(x, mask, FS, "beta_lowgamma", n_surrogates=3, f_high=50)
+    assert res["status"] == "ok" and res["segment_s"] == pytest.approx(70.0)
+
+
+def test_deterministic_given_seed():
+    x = _coupled(7)
+    m = np.zeros(x.size, bool)
+    a = local_pac(x, m, FS, "beta_lowgamma", n_surrogates=10, seed=3, f_high=50)
+    b = local_pac(x, m, FS, "beta_lowgamma", n_surrogates=10, seed=3, f_high=50)
+    assert a == b
+
+
+def test_cross_pac_detects_planted_and_is_directional():
+    xp, xa, _, _ = _planted(8)
+    m = np.zeros(xp.size, bool)
+    res = cross_pac(xp, xa, m, FS, "beta_lowgamma", n_surrogates=50, seed=0, f_high=80)
+    assert res["p_surrogate"] < 0.05
+    rev = cross_pac(xa, xp, m, FS, "beta_lowgamma", n_surrogates=50, seed=0, f_high=80)
+    assert rev["mi"] < res["mi"]
+
+
+def test_p_value_formula_bounds():
+    x = _noise(10)
+    res = local_pac(x, np.zeros(x.size, bool), FS, "beta_lowgamma", n_surrogates=9, f_high=50)
+    assert 1 / 10 <= res["p_surrogate"] <= 1.0
+    assert (res["p_surrogate"] * 10) == pytest.approx(round(res["p_surrogate"] * 10))
+
+
+def _cfg(cfg, n=3, min_seg=30):
+    return {**cfg, "coupling": {**cfg["coupling"], "n_surrogates": n, "min_segment_s": min_seg}}
+
+
+def test_gate_respected(cfg, tmp_path):
+    src = SyntheticSource(1, 3, seed=0, lowpass_hz=30, dur_s=40, frac_long_episode=0.0)
+    df = coupling_table(src, _cfg(cfg), tmp_path)
+    assert len(df) == 3 * 4
+    assert (df["mode"] == "off").all() and (df["status"] == "gated").all()
+    assert df[["mi", "mi_peak", "p_surrogate"]].isna().all().all()
+    assert (tmp_path / "coupling.csv").exists()
+    assert (tmp_path / "run_record_coupling.json").exists()
+
+
+def test_unknown_lowpass_is_off(cfg, tmp_path):
+    src = SyntheticSource(1, 2, seed=1, lowpass_hz=None, dur_s=40, frac_long_episode=0.0)
+    df = coupling_table(src, _cfg(cfg), tmp_path)
+    assert (df["mode"] == "off").all() and df["lowpass_hz"].isna().all()
+
+
+def test_table_modes_scheduled_only_and_columns(cfg, tmp_path):
+    src = SyntheticSource(2, 4, seed=2, lowpass_hz=[90, 60], dur_s=40, frac_long_episode=0.25)
+    df = coupling_table(src, _cfg(cfg), tmp_path)
+    assert list(df.columns[:13]) == ["patient", "clip_id", "timestamp", "kind", "channel",
+                                     "lowpass_hz", "mode", "status", "phase_band", "amp_band",
+                                     "mi", "mi_peak", "p_surrogate"]
+    sched = {c.clip_id for c in src.clips() if c.trigger == "scheduled"}
+    assert set(df["clip_id"]) == sched
+    assert (df.loc[df.lowpass_hz == 90, "mode"] == "beta_lowgamma").all()
+    assert (df.loc[df.lowpass_hz == 60, "mode"] == "beta_lowgamma").all()
+    assert (df.loc[df.lowpass_hz == 60, "amp_band"] == "30-50").all()
+    assert (df.loc[df.lowpass_hz == 90, "amp_band"] == "30-80").all()
+    assert (df["status"] == "ok").all()  # 40 s clips hold a 30 s unmasked segment
+
+
+class _Src:
+    def __init__(self, clip):
+        self.clip = clip
+
+    def clips(self):
+        yield self.clip
+
+    def events(self):
+        return None
+
+    def seizure_labels(self):
+        return None
+
+    def programming(self):
+        return None
+
+
+def test_cross_rows_only_for_known_different_locations(cfg, tmp_path):
+    clip, _ = make_clip(np.random.default_rng(0), exponent=1.5, lowpass_hz=90, dur_s=40,
+                        n_channels=4)
+    locs = ["thalamic", "hippocampal", "unknown", "thalamic"]
+    clip.channels = [ChannelInfo(f"CH{i + 1}", loc, FilterSettings(90, 4)) for i, loc in enumerate(locs)]
+    df = coupling_table(_Src(clip), _cfg(cfg), tmp_path)
+    cross = df[df.kind == "cross"]
+    assert set(cross.channel) == {"CH1→CH2", "CH2→CH1", "CH2→CH4", "CH4→CH2"}
+    assert len(df[df.kind == "local"]) == 4
+    assert (cross["mode"] == "beta_lowgamma").all()
+
+
+def test_cross_pair_off_if_either_channel_gated(cfg, tmp_path):
+    clip, _ = make_clip(np.random.default_rng(0), exponent=1.5, lowpass_hz=90, dur_s=40, n_channels=2)
+    clip.channels = [ChannelInfo("A", "thalamic", FilterSettings(90, 4)),
+                     ChannelInfo("B", "hippocampal", FilterSettings(30, 4))]
+    df = coupling_table(_Src(clip), _cfg(cfg), tmp_path)
+    assert (df[df.kind == "cross"]["mode"] == "off").all()
+    assert (df[df.kind == "cross"]["status"] == "gated").all()
+
+
+def test_flat_channel_does_not_raise(cfg, tmp_path):
+    clip, _ = make_clip(np.random.default_rng(0), exponent=1.5, lowpass_hz=90, dur_s=40, n_channels=2)
+    clip.data[1] = 0.0
+    df = coupling_table(_Src(clip), _cfg(cfg), tmp_path)
+    row = df[(df.kind == "local") & (df.channel == "CH2")].iloc[0]
+    assert row.status == "flat_signal" and np.isnan(row.mi)
