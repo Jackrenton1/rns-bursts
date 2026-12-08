@@ -14,6 +14,7 @@ bands:
 morlet:
   n_cycles: 7
   freq_step_hz: 1
+  invalid_halfwidth_sigma: 5   # kernel half-support in sigma_t = n_cycles/(2 pi f); matches MNE
 welch:
   win_s: 2.0
   overlap: 0.5

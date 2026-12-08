@@ -120,6 +120,10 @@ def test_keyword_defaults_match_yaml(cfg):
     assert d["max_n_peaks"] == cfg["aperiodic"]["max_n_peaks"]
     d = {k: v.default for k, v in inspect.signature(morlet_power).parameters.items()}
     assert d["n_cycles"] == cfg["morlet"]["n_cycles"]
+    assert d["halfwidth_sigma"] == cfg["morlet"]["invalid_halfwidth_sigma"]
+    d = {k: v.default for k, v in inspect.signature(tfr_invalid).parameters.items()}
+    assert d["n_cycles"] == cfg["morlet"]["n_cycles"]
+    assert d["halfwidth_sigma"] == cfg["morlet"]["invalid_halfwidth_sigma"]
 
 
 def test_config_changes_output(cfg):
@@ -133,7 +137,8 @@ def test_config_changes_output(cfg):
     cfg["morlet"]["n_cycles"] = 3
     p3, inv3 = clip_tfr(x[:3000], m[:3000], 250, np.array([20.0]), cfg)
     assert not np.allclose(p7, p3)
-    assert inv3[0, :19].all() and not inv3[0, 40:60].any()  # 3/(2*20)=75 ms = 19 samples
+    h3 = int(np.ceil(5 * 3 / (2 * np.pi * 20) * 250))  # 5 sigma_t = 0.119 s
+    assert inv3[0, :h3].all() and not inv3[0, h3:h3 + 20].any()
 
 
 def test_clip_aperiodic_uses_cfg_mode(cfg):
@@ -150,34 +155,35 @@ def test_tfr_invalid_zone_width(f0):
     mask = np.zeros(n, bool)
     mask[1000:1010] = True
     inv = tfr_invalid(mask, fs, np.array([f0]), 7)[0]
-    h = int(np.ceil(7 / (2 * f0) * fs))
+    h = int(np.ceil(5 * 7 / (2 * np.pi * f0) * fs))
     assert inv[:h].all() and not inv[h]
     assert inv[n - h:].all() and not inv[n - h - 1]
     assert inv[1000 - h] and not inv[1000 - h - 1]
     assert inv[1009 + h] and not inv[1009 + h + 1]
 
 
-def test_morlet_masked_spike_confined_to_invalid_zone():
+def test_morlet_masked_matches_unmasked_outside_invalid_zone():
     rng = np.random.default_rng(5)
-    x = rng.standard_normal(2500)
-    mask = np.zeros(2500, bool)
-    mask[1200:1240] = True
-    x2 = x.copy()
-    x2[1220] += 1e4
+    n = 4000
+    x = rng.standard_normal(n)
+    mask = np.zeros(n, bool)
+    mask[1900:2100] = True
     freqs = np.array([10.0, 20.0, 40.0])
     a = morlet_power(x, 250, freqs, mask=mask)
-    b = morlet_power(x2, 250, freqs, mask=mask)
-    assert np.isfinite(b).all()
+    b = morlet_power(x, 250, freqs)
     inv = tfr_invalid(mask, 250, freqs, 7)
-    np.testing.assert_allclose(b[~inv], a[~inv], rtol=0.01)
-    xn = x2.copy()
+    assert (~inv).sum() > 0 and inv.sum() > 0
+    np.testing.assert_allclose(a[~inv], b[~inv], rtol=1e-6)
+    # and the zone is not trivially everything: power does differ inside it
+    assert not np.allclose(a[inv], b[inv], rtol=1e-3)
+    xn = x.copy()
     xn[mask] = np.nan
     assert np.isfinite(morlet_power(xn, 250, freqs, mask=mask)).all()
 
 
 def test_morlet_wavelet_longer_than_signal():
     with pytest.raises(ValueError, match="longer than"):
-        morlet_power(np.zeros(100), 250, np.array([5.0]))
+        morlet_power(np.zeros(250), 250, np.array([5.0]))
 
 
 def test_aperiodic_psd_rejects_nonpositive_freq():

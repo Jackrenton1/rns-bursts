@@ -102,6 +102,7 @@ def morlet_power(
     freqs: np.ndarray,
     n_cycles: float = 7,
     mask: np.ndarray | None = None,
+    halfwidth_sigma: float = 5.0,
 ) -> np.ndarray:
     """Morlet time-frequency power, shape ``(n_freqs, n_samples)``.
 
@@ -121,7 +122,7 @@ def morlet_power(
         if mask.all():
             raise ValueError("morlet_power: every sample is masked")
         x[mask] = x[~mask].mean()
-    half = n_cycles / (2.0 * freqs.min())
+    half = halfwidth_sigma * n_cycles / (2.0 * np.pi * freqs.min())
     if 2 * half * fs > x.size:
         raise ValueError(
             f"morlet_power: wavelet at {freqs.min():g} Hz ({2 * half:.2f} s) is longer than "
@@ -134,11 +135,15 @@ def morlet_power(
     return p / fs
 
 
-def tfr_invalid(mask: np.ndarray, fs: float, freqs: np.ndarray, n_cycles: float = 7) -> np.ndarray:
+def tfr_invalid(
+    mask: np.ndarray, fs: float, freqs: np.ndarray, n_cycles: float = 7,
+    halfwidth_sigma: float = 5.0,
+) -> np.ndarray:
     """Bool ``(n_freqs, n_samples)``: True where Morlet power is contaminated.
 
-    Masked samples dilated by n_cycles/(2 f) s at each frequency f, plus the first
-    and last n_cycles/(2 f) s of the clip.
+    Masked samples dilated, at each frequency f, by ``halfwidth_sigma * sigma_t`` seconds
+    with sigma_t = n_cycles/(2 pi f) (MNE's Morlet kernel extends 5 sigma_t each side),
+    plus the first and last ``halfwidth_sigma * sigma_t`` seconds of the clip.
     """
     mask = np.asarray(mask, bool)
     freqs = np.asarray(freqs, float)
@@ -148,7 +153,7 @@ def tfr_invalid(mask: np.ndarray, fs: float, freqs: np.ndarray, n_cycles: float 
     out = np.zeros((freqs.size, n), bool)
     pos = np.arange(n)
     for i, f in enumerate(freqs):
-        h = int(np.ceil(n_cycles / (2.0 * f) * fs))
+        h = int(np.ceil(halfwidth_sigma * n_cycles / (2.0 * np.pi * f) * fs))
         lo = np.clip(pos - h, 0, n)
         hi = np.clip(pos + h + 1, 0, n)
         row = (csum[hi] - csum[lo]) > 0
@@ -177,7 +182,8 @@ def clip_aperiodic(freqs, psd, frange, cfg) -> AperiodicFit:
 def clip_tfr(x, mask, fs, freqs, cfg) -> tuple[np.ndarray, np.ndarray]:
     """Morlet power (PSD units) and invalid-zone mask, using ``morlet.n_cycles`` from cfg."""
     n_cycles = cfg["morlet"]["n_cycles"]
+    hs = cfg["morlet"]["invalid_halfwidth_sigma"]
     return (
-        morlet_power(x, fs, freqs, n_cycles=n_cycles, mask=mask),
-        tfr_invalid(mask, fs, freqs, n_cycles=n_cycles),
+        morlet_power(x, fs, freqs, n_cycles=n_cycles, mask=mask, halfwidth_sigma=hs),
+        tfr_invalid(mask, fs, freqs, n_cycles=n_cycles, halfwidth_sigma=hs),
     )
