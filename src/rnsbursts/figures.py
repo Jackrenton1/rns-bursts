@@ -133,8 +133,10 @@ def _night_rows(estimates: pd.DataFrame, headline: dict) -> pd.DataFrame:
     return out
 
 
-def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt: str = "png") -> Path:
-    """Forest plot of night-vs-day rate ratios (log x axis, 95% CI, reference line at 1)."""
+def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt: str = "png",
+                     detector_method: str | None = None) -> Path:
+    """Forest plot of night-vs-day rate ratios (log x axis, 95% CI, reference line at 1). The title
+    names the stats engine, the headline rule and (when given) the burst detector."""
     with plt.rc_context(STYLE):
         d = _night_rows(estimates, headline)
         fig, ax = plt.subplots(figsize=(7.5, max(2.6, 0.6 * len(d) + 1.8)))
@@ -167,7 +169,8 @@ def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt
             ax.set_yticklabels(labels)
             ax.set_ylim(-0.7, len(d) - 0.3)
             ax.set_xlabel("Ratio, night vs day (log scale; 95% CI)")
-        ax.set_title(f"Night effect (engine: {engine}; headline: {choice})", loc="left")
+        det = f"; detector: {detector_method}" if detector_method else ""
+        ax.set_title(f"Night effect (engine: {engine}; headline: {choice}{det})", loc="left")
         if d.attrs.get("dropped"):
             fig.text(0.01, 0.01, "Not drawn (ratio has no CI): " + ", ".join(d.attrs["dropped"]),
                      ha="left", va="bottom", fontsize=9)

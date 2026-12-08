@@ -2,4 +2,20 @@
 __pycache__/
 *.egg-info/
 .pytest_cache/
+
+# Pipeline outputs: never commit them (they may hold patient data). `rnsbursts run` on a
+# non-synthetic source also refuses an --out inside this work tree. calibrated.yaml (synthetic-
+# derived k only) stays committable.
 out/
+out*/
+results*/
+dist/
+figures/
+*.parquet
+features.csv
+validation.json
+run_record_*.json
+calibration.csv
+coupling*.csv
+coupling_comod.npz
+exclusions*.csv

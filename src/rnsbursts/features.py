@@ -9,6 +9,7 @@ import pandas as pd
 from .bandwidth import estimate_rolloff
 from .bandwidth import usable_range
 from .bursts import channel_bursts, clip_aperiodic, prepare_channel
+from .config import detector_method
 from .io.base import ClipSource
 from .runrecord import write_run_record
 from .timeofday import is_night
@@ -18,7 +19,7 @@ COLUMNS = ["patient", "clip_id", "timestamp", "night", "trigger", "channel", "lo
            "lowpass_hz", "highpass_hz", "usable_s", "unmasked_s", "band", "burst_count",
            "burst_rate_per_s", "dur_mean_s", "dur_median_s", "amp_rel_mean", "peak_freq_mean_hz",
            "frac_time_in_burst", "band_power", "ap_exponent", "ap_offset", "rolloff_hz",
-           "rolloff_flag", "qc_flags"]
+           "rolloff_flag", "qc_flags", "detector_method"]
 DROP_COLUMNS = ["patient", "clip_id", "channel", "reason"]
 _NAN = float("nan")
 
@@ -64,6 +65,7 @@ def clip_features(clip: Clip, cfg: dict, k: float | dict[str, float],
     night = bool(is_night(pd.Series([clip.timestamp]), tz=cfg["timezone"],
                           day_hours=tuple(cfg["day_hours"])).iloc[0])
     flag_hz = cfg["bandwidth"]["rolloff_flag_hz"]
+    method = detector_method(cfg)
     rows, drops = [], []
     for x, ch in zip(data, clip.channels):
         prep = prepare_channel(x, fs, ch.filters, cfg)
@@ -100,7 +102,8 @@ def clip_features(clip: Clip, cfg: dict, k: float | dict[str, float],
                 frac_time_in_burst=float(dur.sum()) / valid_s if valid_s > 0 else _NAN,
                 band_power=float(prep.welch_psd[sel].mean() * (hi - lo)) if sel.any() else _NAN,
                 ap_exponent=prep.fit.exponent, ap_offset=prep.fit.offset,
-                rolloff_hz=_nan_none(rolloff), rolloff_flag=rflag, qc_flags=";".join(flags)))
+                rolloff_hz=_nan_none(rolloff), rolloff_flag=rflag, qc_flags=";".join(flags),
+                detector_method=method))
     return pd.DataFrame(rows, columns=COLUMNS), drops
 
 

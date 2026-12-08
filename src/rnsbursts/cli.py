@@ -5,9 +5,12 @@
   at the chosen k (``calibration.csv``) and a run record.
 * ``validate`` - runs the acceptance harness (spec 5.9) at the config's frozen k and writes
   ``validation_report.csv``, ``sensitivity_curve.csv``, ``false_rates.csv`` and ``validation.json``.
-  Exit code 1 if any row fails.
-* ``run`` - the analysis. A non-synthetic source is refused unless ``<out>/validation.json`` shows a
-  passed validation with the same config hash and k (``check_validation``).
+  Exit code 1 if any row fails. Validation is defined for ``bursts.method: aperiodic`` only; any
+  other method is marked not passed without running the harness.
+* ``run`` - the analysis. A non-synthetic source is refused unless ``--out`` lies outside the
+  package's git work tree (``check_out_dir``) and ``<out>/validation.json`` shows a passed
+  validation with the same gate config hash (``bursts.method`` normalised to aperiodic), k and
+  code hash (``check_validation``).
 
 Sources come from ``ADAPTERS`` (name -> factory taking the ``--source-config`` options as keyword
 arguments). Only ``synthetic`` is registered; the RNI adapter is added once an export is seen.
@@ -29,10 +32,10 @@ import yaml
 
 from ._version import __version__
 from .bursts import calibration_table, channel_bursts, k_from_table, prepare_channel
-from .config import config_hash, load_config
+from .config import VALIDATED_METHOD, config_hash, detector_method, gate_config_hash, load_config
 from .io.base import ClipSource
 from .io.synthetic import SyntheticSource
-from .runrecord import write_run_record
+from .runrecord import code_hash, write_run_record
 
 log = logging.getLogger("rnsbursts")
 
@@ -154,6 +157,22 @@ def cmd_validate(args) -> int:
     k = _need_k(cfg, args.config)
     out = Path(args.out) if args.out else Path(args.config).resolve().parent
     out.mkdir(parents=True, exist_ok=True)
+    settings = {"seed": args.seed, "n_clips_per_condition": args.n_clips,
+                "n_recovery_clips": args.n_recovery_clips}
+    method = detector_method(cfg)
+    if method != VALIDATED_METHOD:
+        reason = "validation is defined for method aperiodic only"
+        _dump_json(out / "validation.json", {
+            "config_hash": config_hash(cfg), "k": k, "passed": False, "reason": reason, "rows": [],
+            "A90": None, "detector_method": method, "code_version": __version__,
+            "code_hash": code_hash(), "timestamp": datetime.now(timezone.utc).isoformat(),
+            "settings": settings})
+        write_run_record(out, cfg, "validation", extra={"passed": False, "reason": reason,
+                                                        "detector_method": method})
+        print(f"NOT PASSED: {reason} (bursts.method is {method!r}); validate the same config with "
+              f"bursts.method: aperiodic, then run the {method} sensitivity analysis on top of it; "
+              f"wrote {out / 'validation.json'}")
+        return EXIT_FAILED
     log.info("acceptance at k=%s: %d clips per condition, %d recovery clips, seed %d",
              k, args.n_clips, args.n_recovery_clips, args.seed)
     rep = run_acceptance(cfg, k, seed=args.seed, n_clips_per_condition=args.n_clips,
@@ -164,11 +183,10 @@ def cmd_validate(args) -> int:
     passed = bool(rep["passed"].all())
     a90 = rep.attrs["a90"]
     _dump_json(out / "validation.json", {
-        "config_hash": config_hash(cfg), "k": k, "passed": passed,
-        "rows": rep.to_dict(orient="records"), "A90": a90,
-        "code_version": __version__, "timestamp": datetime.now(timezone.utc).isoformat(),
-        "settings": {"seed": args.seed, "n_clips_per_condition": args.n_clips,
-                     "n_recovery_clips": args.n_recovery_clips}})
+        "config_hash": gate_config_hash(cfg), "k": k, "passed": passed,
+        "rows": rep.to_dict(orient="records"), "A90": a90, "detector_method": method,
+        "code_version": __version__, "code_hash": code_hash(),
+        "timestamp": datetime.now(timezone.utc).isoformat(), "settings": settings})
     write_run_record(out, cfg, "validation", extra={
         "passed": passed, "A90": a90 if math.isfinite(a90) else None, "seed": args.seed,
         "n_clips_per_condition": args.n_clips, "n_recovery_clips": args.n_recovery_clips})
@@ -181,24 +199,51 @@ def cmd_validate(args) -> int:
 
 # ------------------------------------------------------------------------------ run
 
-DEFAULT_MIN_CALIBRATION_CLIPS = 20
-DEFAULT_MIN_RECOVERY_CLIPS = 40
+FLOOR_MIN_CALIBRATION_CLIPS = 20  # code floors: the config can raise the minimums, never lower them
+FLOOR_MIN_RECOVERY_CLIPS = 40
 
 
-def _min_clips(cfg: dict) -> tuple[int, int]:
+def effective_min_clips(cfg: dict) -> tuple[int, int]:
+    """``(min_calibration_clips, min_recovery_clips)`` the gate enforces: the larger of the
+    config's ``validation.*`` value and the code floor (20 / 40)."""
     v = cfg.get("validation") or {}
-    return (int(v.get("min_calibration_clips", DEFAULT_MIN_CALIBRATION_CLIPS)),
-            int(v.get("min_recovery_clips", DEFAULT_MIN_RECOVERY_CLIPS)))
+    return (max(int(v.get("min_calibration_clips", 0) or 0), FLOOR_MIN_CALIBRATION_CLIPS),
+            max(int(v.get("min_recovery_clips", 0) or 0), FLOOR_MIN_RECOVERY_CLIPS))
+
+
+def package_repo_root() -> Path | None:
+    """The git work tree that contains this package (the nearest parent holding ``.git``, a
+    directory or a worktree's file), or None when the package is not inside one (an installed
+    wheel). Pure filesystem walk: git need not be installed."""
+    here = Path(__file__).resolve().parent
+    for d in (here, *here.parents):
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def check_out_dir(out: Path) -> None:
+    """Refuse a non-synthetic ``--out`` inside the package's git work tree, where patient outputs
+    could be committed. Skipped when the package is not in a git tree."""
+    root = package_repo_root()
+    if root is None:
+        return
+    target = Path(out).expanduser().resolve()
+    if target == root or root in target.parents:
+        raise CLIError(f"refusing to write patient outputs to {target}: it is inside the git work "
+                       f"tree of the rnsbursts code ({root}); choose an --out outside the clone "
+                       f"(validate into that directory too)")
 
 
 def check_validation(out: Path, cfg: dict) -> dict:
     """The validation gate for non-synthetic sources. ``<out>/validation.json`` must be a JSON object
     with ``passed: true``, a non-empty ``rows`` list whose every row passed, ``A90`` and
-    ``timestamp``, this config's hash and k, and sample sizes at least the config's
-    ``validation.min_calibration_clips`` (false-rate clips per condition) and
-    ``validation.min_recovery_clips``; the config's ``bursts.k_calibration_clips`` must be at least
-    ``min_calibration_clips``. There is no override. Returns the record; raises CLIError naming
-    every problem found."""
+    ``timestamp``, this config's gate hash (``gate_config_hash``: ``bursts.method`` normalised to
+    aperiodic) and k, this code's ``code_hash``, and sample sizes at least the effective minimums
+    (``effective_min_clips``: the config's ``validation.min_calibration_clips`` /
+    ``min_recovery_clips`` raised to the code floors 20 / 40); the config's
+    ``bursts.k_calibration_clips`` must be at least the calibration minimum. There is no override.
+    Returns the record; raises CLIError naming every problem found."""
     path = Path(out) / "validation.json"
     fix = (f"run `rnsbursts validate --config <this config> --out {out}` at the required sample "
            f"sizes and get every row to pass before analysing patient data")
@@ -224,7 +269,7 @@ def check_validation(out: Path, cfg: dict) -> dict:
     for key in ("A90", "timestamp"):
         if rec.get(key) is None:
             problems.append(f"it has no {key}")
-    want_hash = config_hash(cfg)
+    want_hash = gate_config_hash(cfg)
     if rec.get("config_hash") != want_hash:
         problems.append(f"config_hash differs (validated {rec.get('config_hash')}, current {want_hash})")
     k_now, k_val = cfg["bursts"].get("k") or {}, rec.get("k") or {}
@@ -234,7 +279,11 @@ def check_validation(out: Path, cfg: dict) -> dict:
         bands = sorted(b for b in set(k_now) | set(k_val) if k_now.get(b) != k_val.get(b))
         problems.append("k differs for " + ", ".join(
             f"{b} (validated {k_val.get(b)}, current {k_now.get(b)})" for b in bands))
-    min_cal, min_rec = _min_clips(cfg)
+    want_code = code_hash()
+    if rec.get("code_hash") != want_code:
+        problems.append(f"code_hash differs (validated {rec.get('code_hash')}, current {want_code}): "
+                        f"the code changed since validation")
+    min_cal, min_rec = effective_min_clips(cfg)
     settings = rec.get("settings") if isinstance(rec.get("settings"), dict) else {}
     for key, minimum, cfg_key in (("n_clips_per_condition", min_cal, "min_calibration_clips"),
                                   ("n_recovery_clips", min_rec, "min_recovery_clips")):
@@ -242,14 +291,15 @@ def check_validation(out: Path, cfg: dict) -> dict:
         if not isinstance(n, int) or isinstance(n, bool):
             problems.append(f"validation {key} not recorded")
         elif n < minimum:
-            problems.append(f"validation used {key}={n} < validation.{cfg_key} ({minimum})")
+            problems.append(f"validation used {key}={n} < minimum {minimum} (validation.{cfg_key}, "
+                            f"never below the code floor)")
     kc = cfg["bursts"].get("k_calibration_clips")
     if not isinstance(kc, int) or isinstance(kc, bool):
         problems.append("the config's bursts.k_calibration_clips is missing: k must come from "
                         "`rnsbursts calibrate` (which records it)")
     elif kc < min_cal:
-        problems.append(f"k was calibrated with bursts.k_calibration_clips={kc} < "
-                        f"validation.min_calibration_clips ({min_cal}); recalibrate")
+        problems.append(f"k was calibrated with bursts.k_calibration_clips={kc} < minimum {min_cal} "
+                        f"(validation.min_calibration_clips, never below the code floor); recalibrate")
     if problems:
         raise CLIError(f"refusing to run on a non-synthetic source: {path}: " + "; ".join(problems)
                        + f"; {fix}")
@@ -326,6 +376,7 @@ def _models(features, clips, ex, cfg, out_dir: Path, before_h, after_h) -> dict:
     if isinstance(summary.get("slot"), dict):
         summary["slot"] = {k: v for k, v in summary["slot"].items() if not isinstance(v, pd.DataFrame)}
     summary.update({
+        "detector_method": detector_method(cfg),
         "periictal": {"before_h": before_h, "after_h": after_h},
         "seizure_source": ex["seizure_source"],
         "time_design": ex["design"],
@@ -373,6 +424,7 @@ def cmd_run(args) -> int:
         raise CLIError(f"unknown source '{args.source}'; known sources: {', '.join(sorted(ADAPTERS))}")
     validation = None
     if args.source != SYNTHETIC:
+        check_out_dir(out)
         validation = check_validation(out, cfg)
     source = make_source(args.source, options)
     out.mkdir(parents=True, exist_ok=True)
@@ -429,7 +481,8 @@ def cmd_run(args) -> int:
     patients = sorted(clips["patient"].unique())
     figs = [F.fig_rate_by_hour(features, tz, fig_dir, fmt, day_hours=dh),
             F.fig_night_forest(forest_estimates(main["result"]),
-                               main["result"]["diagnostics"].get("headline") or {}, fig_dir, fmt),
+                               main["result"]["diagnostics"].get("headline") or {}, fig_dir, fmt,
+                               detector_method=detector_method(cfg)),
             F.fig_ap_exponent(features, fig_dir, fmt, patients=patients)]
     ex_fig = _example_clip(source, features, cfg, k, fig_dir, fmt, patients)
     if ex_fig is not None:
@@ -440,7 +493,8 @@ def cmd_run(args) -> int:
     write_run_record(out, cfg, "figures", extra={"files": [str(p.relative_to(out)) for p in figs]})
 
     write_run_record(out, cfg, "run", extra={
-        "source": args.source, "source_options": options, "sensitivity": bool(args.sensitivity),
+        "source": args.source, "source_options": options, "detector_method": detector_method(cfg),
+        "sensitivity": bool(args.sensitivity),
         "coupling": not args.no_coupling, "validation": validation, "outputs": outputs,
         "figures": [str(p.relative_to(out)) for p in figs]})
     m = main["summary"]
@@ -485,8 +539,9 @@ def build_parser() -> argparse.ArgumentParser:
                                            "clips_per_patient, seed, night_rate_ratio, ...)")
     r.add_argument("--out", required=True, help="output directory (holds validation.json for "
                                                 "non-synthetic sources)")
-    r.add_argument("--sensitivity", action="store_true",
-                   help="also rerun the models with the periictal.sensitivity_* window")
+    r.add_argument("--sensitivity", action=argparse.BooleanOptionalAction, default=True,
+                   help="rerun the models with the periictal.sensitivity_* window (1 h / 1 h); on by "
+                        "default (spec 5.3: both results are reported), --no-sensitivity skips it")
     r.add_argument("--no-coupling", action="store_true", help="skip the coupling module")
     r.add_argument("--fig-format", default="png", choices=["png", "svg", "pdf"],
                    help="figure format (default png)")

@@ -69,3 +69,19 @@ def load_config(path: str | Path) -> dict:
 def config_hash(cfg: dict) -> str:
     canon = json.dumps(cfg, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canon.encode()).hexdigest()[:12]
+
+
+VALIDATED_METHOD = "aperiodic"
+
+
+def detector_method(cfg: dict) -> str:
+    """The burst detector a config runs (``bursts.method``, default ``aperiodic``)."""
+    return str(cfg["bursts"].get("method", VALIDATED_METHOD))
+
+
+def gate_config_hash(cfg: dict) -> str:
+    """``config_hash`` with ``bursts.method`` set to ``aperiodic``: the hash the validation gate
+    compares. Validation is defined for the aperiodic detector only, so a sensitivity run with
+    another detector is admitted on top of a passing aperiodic validation of an otherwise
+    identical config (every other key, including ``bursts.percentile`` / ``envelope_k``, counts)."""
+    return config_hash({**cfg, "bursts": {**cfg["bursts"], "method": VALIDATED_METHOD}})
