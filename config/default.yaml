@@ -27,7 +27,9 @@ bursts:
   k: null
   min_cycles: 3
   max_false_rate_per_s: 0.05
-  method: aperiodic
+  method: aperiodic           # aperiodic | percentile | envelope (alternatives: sensitivity only)
+  percentile: 95             # method percentile: per-frequency percentile of the clip's own power
+  envelope_k: 1.5            # method envelope: amplitude multiple of the median (not calibrated)
 qc:
   min_usable_s: 30
   flat_std_uv: 1.0e-6      # unmasked std below this = flat/disconnected channel

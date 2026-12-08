@@ -17,6 +17,9 @@ version = {attr = "rnsbursts._version.__version__"}
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
+markers = [
+    "slow: takes more than 30 s (k calibration, acceptance); still runs by default",
+]
 filterwarnings = [
     "ignore::DeprecationWarning:pactools.*",
 ]
