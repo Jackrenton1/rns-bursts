@@ -1,0 +1,62 @@
+"""Config loading, validation and hashing."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import yaml
+
+ALLOWED_LOWPASS = {30, 60, 90, 120}
+ALLOWED_HIGHPASS = {4, 8, 12}
+APERIODIC_MODES = {"fixed", "knee"}
+
+_REQUIRED = [
+    "fs", "timezone", "day_hours", "rns", "bands", "morlet", "welch", "aperiodic",
+    "bursts", "qc", "periictal", "audit", "epochs", "stats",
+]
+
+
+def _get(cfg: dict, dotted: str):
+    cur = cfg
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            raise ValueError(f"config: missing key '{dotted}'")
+        cur = cur[part]
+    return cur
+
+
+def validate_config(cfg: dict) -> dict:
+    """Raise ValueError naming the offending key; return cfg."""
+    if not isinstance(cfg, dict):
+        raise ValueError("config: top level must be a mapping")
+    for key in _REQUIRED:
+        _get(cfg, key)
+    for key in ("rns.lowpass_settings", "rns.highpass_settings"):
+        _get(cfg, key)
+    bad = set(cfg["rns"]["lowpass_settings"]) - ALLOWED_LOWPASS
+    if bad:
+        raise ValueError(f"config: rns.lowpass_settings has invalid values {sorted(bad)}; "
+                         f"allowed {sorted(ALLOWED_LOWPASS)}")
+    bad = set(cfg["rns"]["highpass_settings"]) - ALLOWED_HIGHPASS
+    if bad:
+        raise ValueError(f"config: rns.highpass_settings has invalid values {sorted(bad)}; "
+                         f"allowed {sorted(ALLOWED_HIGHPASS)}")
+    if cfg["aperiodic"].get("mode") not in APERIODIC_MODES:
+        raise ValueError(f"config: aperiodic.mode must be one of {sorted(APERIODIC_MODES)}")
+    if not cfg["fs"] > 0:
+        raise ValueError("config: fs must be positive")
+    if len(cfg["day_hours"]) != 2:
+        raise ValueError("config: day_hours must be [start, end]")
+    return cfg
+
+
+def load_config(path: str | Path) -> dict:
+    with open(path) as fh:
+        cfg = yaml.safe_load(fh)
+    return validate_config(cfg)
+
+
+def config_hash(cfg: dict) -> str:
+    canon = json.dumps(cfg, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canon.encode()).hexdigest()[:12]

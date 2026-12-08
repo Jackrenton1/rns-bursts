@@ -1,0 +1,17 @@
+name: rnsbursts
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - pandas
+  - mne
+  - specparam
+  - pactools
+  - pyarrow
+  - pyyaml
+  - pytest
+  - r-base
+  - r-glmmtmb
+  - r-dharma

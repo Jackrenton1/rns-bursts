@@ -1,0 +1,40 @@
+fs: 250
+timezone: America/New_York
+day_hours: [7, 19]
+rns:
+  lowpass_settings: [30, 60, 90, 120]
+  highpass_settings: [4, 8, 12]
+  default_lowpass: 90
+  default_highpass: 4
+bands:
+  beta: [13, 30]
+  beta_min_width_hz: 10
+  gamma_cap_hz: 115
+  low_gamma_narrow: [30, 50]
+morlet:
+  n_cycles: 7
+  freq_step_hz: 1
+welch:
+  win_s: 2.0
+  overlap: 0.5
+aperiodic:
+  mode: fixed
+bursts:
+  k: null
+  min_cycles: 3
+  max_false_rate_per_s: 0.05
+  method: aperiodic
+qc:
+  min_usable_s: 30
+periictal:
+  before_h: 2
+  after_h: 6
+  sensitivity_before_h: 1
+  sensitivity_after_h: 1
+audit:
+  min_kept_scheduled: 20
+  max_ratio_fold: 2
+epochs:
+  window_months: 6
+stats:
+  min_patients_mixed: 6

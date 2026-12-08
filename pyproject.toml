@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rnsbursts"
+dynamic = ["version"]
+requires-python = ">=3.11"
+dependencies = ["numpy", "scipy", "pandas", "mne", "specparam", "pactools", "pyarrow", "pyyaml"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "rnsbursts._version.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+filterwarnings = [
+    "ignore::DeprecationWarning:pactools.*",
+]

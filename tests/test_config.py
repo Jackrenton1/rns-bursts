@@ -1,0 +1,80 @@
+import json
+
+import pytest
+
+from conftest import ROOT, K_TEST
+from rnsbursts.config import config_hash, load_config
+from rnsbursts.runrecord import write_run_record
+
+DEFAULT = ROOT / "config" / "default.yaml"
+
+
+def test_default_config_values():
+    cfg = load_config(DEFAULT)
+    assert cfg["fs"] == 250
+    assert cfg["bands"]["beta"] == [13, 30]
+    assert cfg["bursts"]["min_cycles"] == 3
+    assert cfg["bursts"]["max_false_rate_per_s"] == 0.05
+    assert cfg["morlet"]["n_cycles"] == 7
+    assert cfg["periictal"]["before_h"] == 2 and cfg["periictal"]["after_h"] == 6
+    assert cfg["qc"]["min_usable_s"] == 30
+    assert cfg["timezone"] == "America/New_York"
+    assert cfg["bursts"]["k"] is None
+    assert cfg["rns"]["lowpass_settings"] == [30, 60, 90, 120]
+    assert cfg["rns"]["highpass_settings"] == [4, 8, 12]
+
+
+def test_fixture_cfg_and_constant(cfg, rng):
+    assert cfg["fs"] == 250
+    assert K_TEST == 4.0
+    assert 0 <= rng.random() < 1
+
+
+def test_config_hash_stable_and_sensitive():
+    cfg = load_config(DEFAULT)
+    assert config_hash(cfg) == config_hash(dict(cfg))
+    assert len(config_hash(cfg)) == 12
+    changed = {**cfg, "fs": 256}
+    assert config_hash(changed) != config_hash(cfg)
+
+
+def _write_modified(tmp_path, text_from, text_to):
+    p = tmp_path / "bad.yaml"
+    p.write_text(DEFAULT.read_text().replace(text_from, text_to))
+    return p
+
+
+def test_invalid_lowpass_rejected(tmp_path):
+    p = _write_modified(tmp_path, "lowpass_settings: [30, 60, 90, 120]",
+                        "lowpass_settings: [30, 60, 75]")
+    with pytest.raises(ValueError, match="lowpass_settings"):
+        load_config(p)
+
+
+def test_invalid_highpass_rejected(tmp_path):
+    p = _write_modified(tmp_path, "highpass_settings: [4, 8, 12]",
+                        "highpass_settings: [4, 8, 10]")
+    with pytest.raises(ValueError, match="highpass_settings"):
+        load_config(p)
+
+
+def test_missing_key_rejected(tmp_path):
+    p = tmp_path / "bad.yaml"
+    p.write_text("fs: 250\n")
+    with pytest.raises(ValueError, match="timezone"):
+        load_config(p)
+
+
+def test_invalid_aperiodic_mode_rejected(tmp_path):
+    p = _write_modified(tmp_path, "mode: fixed", "mode: bogus")
+    with pytest.raises(ValueError, match="aperiodic.mode"):
+        load_config(p)
+
+
+def test_run_record_fields(tmp_path, cfg):
+    p = write_run_record(tmp_path, cfg, stage="test")
+    rec = json.loads(p.read_text())
+    assert set(rec) >= {"config_hash", "code_version", "packages", "timestamp", "stage"}
+    assert rec["config_hash"] == config_hash(cfg)
+    assert rec["stage"] == "test"
+    assert "numpy" in rec["packages"]
