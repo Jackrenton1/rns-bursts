@@ -1,0 +1,148 @@
+# rnsbursts
+
+Offline pipeline that detects beta (and, where the filters allow, low-gamma) bursts in chronic
+NeuroPace RNS recordings and tests whether burst rates differ between night and day (Chan Lab,
+Rockefeller Neuroscience Institute, WVU). Design: `docs/superpowers/specs/2026-12-07-rns-beta-burst-pipeline-design.md`.
+
+> **Patient data stay on RNI systems.** Run the pipeline only on an RNI workstation covered by the
+> IRB protocol. Do not copy clips, feature tables, model outputs or figures made from patient data
+> off RNI systems, and never commit them to this repository: it holds code and synthetic examples
+> only. Patient keys must be pseudonymous; figures show only `P01, P02, ...`. The pipeline makes no
+> network access at run time.
+
+## Install
+
+### Online (development machine)
+
+```bash
+conda env create -f environment.yml        # Python 3.11, scientific stack, R + glmmTMB + DHARMa
+conda activate rnsbursts
+pip install --no-deps -e .                 # provides the `rnsbursts` command
+pytest -q                                  # full suite, ~10-20 min (slow tests included)
+```
+
+Without conda: `pip install -e .` (Python >= 3.11) and install R with `glmmTMB`, `DHARMa` and
+`jsonlite` (versions in `r-packages.txt`). If `Rscript` is not on `PATH`, the models fall back to a
+statsmodels GEE and every output says so (`engine: statsmodels_fallback`).
+
+### Offline (RNI workstation, no network)
+
+The deployment artefact is a packed conda environment built from a lock file:
+
+1. On a **connected** linux-64 machine with conda, `conda-lock` and `conda-pack`:
+   `scripts/build_offline_bundle.sh dist/`. This writes `environment.lock.yml` (the explicit
+   linux-64 lock; commit it), `dist/rnsbursts-env-linux-64.tar.gz` (the whole environment,
+   Python and R included), the `rnsbursts` wheel, `INSTALL_OFFLINE.txt` and `SHA256SUMS`.
+2. Copy `dist/` to the workstation, then:
+
+   ```bash
+   cd dist && sha256sum -c SHA256SUMS
+   mkdir -p ~/envs/rnsbursts && tar -xzf rnsbursts-env-linux-64.tar.gz -C ~/envs/rnsbursts
+   source ~/envs/rnsbursts/bin/activate && conda-unpack
+   rnsbursts --version
+   ```
+
+`environment.lock.yml` is **not** in the repository yet: conda-lock was not available where this
+release was built, so it must be generated on a conda machine by the script above (a hand-written
+lock would be a fabrication). Until then the pinned versions the test suite passed with are in
+`requirements.lock.txt` (Python packages; pins for Python 3.13, the build sandbox) and
+`r-packages.txt` (R 4.3.3, glmmTMB 1.1.8, DHARMa 0.5.1, jsonlite 1.8.8). If conda-forge lacks
+`specparam` or `pactools` for the platform, move them to a `pip:` subsection of `environment.yml`
+before locking; conda-lock and conda-pack carry pip packages too.
+
+The run record takes the code version from `src/rnsbursts/_version.py` (0.1.0), so git is not
+needed on the workstation.
+
+## Commands
+
+Every command reads one YAML config (start from `config/default.yaml`) and writes a run record
+(`run_record_<stage>.json`: config hash, code version, package versions, timestamp) next to its
+outputs. `python -m rnsbursts ...` is equivalent to `rnsbursts ...`.
+
+### 1. `rnsbursts calibrate --config C [--out DIR] [--n-clips 20] [--seed 0]`
+
+Calibrates the burst threshold k per band (beta, low_gamma, low_gamma_narrow) on pure 1/f
+synthetic clips over the 4 exponents x low-pass {60, 90, 120} x high-pass {4, 8, 12} grid: the
+smallest k with at most `bursts.max_false_rate_per_s` (0.05) false bursts/s in every condition.
+Writes to `DIR` (default: the config's own directory):
+
+- `calibrated.yaml`: the input config with `bursts.k` set. **Use this file for every later
+  command**; do not edit k by hand.
+- `calibration.csv`: false-burst rate per condition and band at the chosen k.
+- `run_record_calibration.json`.
+
+At the default 20 clips per condition this takes about 20 minutes.
+
+### 2. `rnsbursts validate --config calibrated.yaml --out RESULTS [--n-clips 20] [--seed 1] [--n-recovery-clips 40]`
+
+The acceptance harness (spec 5.9) at the frozen k, on fresh synthetic clips. Writes to `RESULTS`
+(default: the config's directory; use the same directory you will pass to `run`):
+
+- `validation_report.csv`: one row per test (`false_rate`, `detection_floor`, `onset_error`,
+  `stim_coverage_125`, `stim_coverage_200`, `coupling_gate`, `bandwidth_rules`) with value,
+  threshold and pass/fail.
+- `sensitivity_curve.csv`: recovery by planted amplitude (multiples of k_beta) and exponent.
+- `false_rates.csv`: per condition x band false rates and their Poisson p-values.
+- `validation.json`: `{config_hash, k, passed, rows, A90, code_version, timestamp}`.
+- `run_record_validation.json`.
+
+Exit code 0 if every row passes, 1 if any fails. About 6 minutes at the defaults.
+
+**Sensitivity floor A90.** The pipeline's stated detection floor is A90: the smallest planted
+burst amplitude (in multiples of k_beta, grid 1.0-4.0) at which every aperiodic exponent reaches
+sensitivity >= 0.90 with a false-corrected rate ratio within 10%. It is reported in
+`validation.json` (`"A90"`), in the `detection_floor` row of `validation_report.csv`, and on the
+terminal. Bursts weaker than A90 x k_beta times the background are detected only partly
+(see `sensitivity_curve.csv`), and burst-rate estimates include the false-burst floor
+(<= 0.05/s). Report A90 with every result.
+
+### 3. `rnsbursts run --config calibrated.yaml --source synthetic|<adapter> --out RESULTS [--sensitivity] [--no-coupling] [--source-config S.yaml] [--fig-format png|svg|pdf]`
+
+**Validation gate.** For any source other than `synthetic`, `run` refuses to start unless
+`RESULTS/validation.json` exists, says `passed: true`, and its `config_hash` and `k` equal those of
+the config given to `run`. Any edit to the config after validation changes its hash, so validate
+again. The error names what is missing or mismatched.
+
+Sources are registered in `rnsbursts.cli.ADAPTERS`. Only `synthetic` exists; the RNI adapter is
+written once a de-identified sample export is available. `--source-config` is a YAML mapping of
+source options; for `synthetic`: `n_patients` (default 8), `clips_per_patient` (60), `seed` (0)
+and any `SyntheticSource` option, e.g.
+
+```yaml
+n_patients: 8
+clips_per_patient: 60
+seed: 3
+night_rate_ratio: 1.5   # planted night/day beta rate ratio
+```
+
+Stages, in order: features -> clip table, seizure times, peri-ictal keep, programming epochs,
+exclusion audit -> model data -> models -> (with `--sensitivity`) the models again with the
+`periictal.sensitivity_before_h/after_h` window (1 h / 1 h) -> coupling (skip with
+`--no-coupling`; slow at defaults, about 2 h per patient) -> pre-trigger summary of non-scheduled
+clips -> figures.
+
+## Outputs of `run` (in `RESULTS`)
+
+| File | Content |
+| --- | --- |
+| `features.parquet`, `features.csv` | one row per clip x channel x band (spec 5.6) |
+| `exclusions.csv` | channels dropped by QC, with reason (`too_short`, `flat_signal`, ...) |
+| `audit.csv` | per patient: scheduled clips stored/kept by day and night, `flag_low_n`, `flag_ratio`, `seizure_source` (`labels`, `event_log` or `stored_clips`) |
+| `stats_estimates.csv`, `stats_night_effects.csv`, `stats_diagnostics.json` | model terms with 95% CIs, the night effects with BH-adjusted p, diagnostics (engine, headline rule, AIC, DHARMa, exclusions) |
+| `models.json` | model summary: engine, headline choice, the primary night rate ratio (`night_primary`), peri-ictal window, time design per patient, paths of the files above |
+| `audit_sensitivity.csv`, `models_sensitivity.json`, `sensitivity/` | the same for the 1 h / 1 h peri-ictal window (`--sensitivity`) |
+| `coupling.csv` | phase-amplitude coupling per channel (and across leads where locations are known), gated by the filter settings |
+| `pretrigger.csv` | descriptive per patient x trigger x band summary of the first 30 s of non-scheduled clips (no inference) |
+| `figures/` | `rate_by_hour`, `night_forest`, `example_clip_most_beta_bursts`, `ap_exponent`, `comodulograms` |
+| `run_record_*.json` | one per stage: `features`, `exclusion`, `stats`, `coupling`, `pretrigger`, `figures`, `run` (the last also records the source, its options and the validation record used) |
+
+The night effect is a rate ratio of **detected** bursts. Detected rates include the false-burst
+floor, which does not change between day and night, and miss part of the bursts below A90, so the
+detected ratio is pulled towards 1 relative to the true rate ratio of the underlying bursts.
+
+## Tests
+
+`pytest -q` runs everything, including the slow calibration, acceptance and end-to-end tests
+(`-m "not slow"` skips them). The end-to-end test (`tests/test_cli_e2e.py`) runs `calibrate`,
+`validate` and `run --sensitivity` on a synthetic cohort with reduced settings listed at the top of
+that file.

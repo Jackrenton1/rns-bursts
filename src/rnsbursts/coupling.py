@@ -148,8 +148,9 @@ def _row(clip, kind, channel, lowpass, res, status=None):
 def select_clips(keys: list[tuple[str, pd.Timestamp, str]], max_per_patient: int) -> tuple[set, dict]:
     """Choose at most ``max_per_patient`` clips per patient: sort by timestamp (clip id breaks
     ties) and take evenly spaced indices, so the choice is deterministic and spans the whole
-    recording. ``keys`` = (patient, timestamp, clip_id). Returns (selected clip ids, per-patient
-    ``{"n_clips_available", "n_clips_used"}``)."""
+    recording. ``keys`` = (patient, timestamp, clip_id). Returns (selected ``(patient, clip_id)``
+    pairs, per-patient ``{"n_clips_available", "n_clips_used"}``). Selection is keyed on the pair,
+    so clip ids that repeat across patients (per-patient numbering) do not leak between them."""
     by_patient: dict[str, list] = {}
     for patient, ts, cid in keys:
         by_patient.setdefault(patient, []).append((ts, cid))
@@ -159,7 +160,7 @@ def select_clips(keys: list[tuple[str, pd.Timestamp, str]], max_per_patient: int
         n = len(items)
         idx = np.arange(n) if n <= max_per_patient else np.round(
             np.linspace(0, n - 1, max_per_patient)).astype(int)
-        chosen.update(items[i][1] for i in idx)
+        chosen.update((patient, items[i][1]) for i in idx)
         counts[patient] = {"n_clips_available": n, "n_clips_used": len(idx)}
     return chosen, counts
 
@@ -190,7 +191,7 @@ def coupling_table(source: ClipSource, cfg: dict, out_dir: Path) -> pd.DataFrame
     keys = [(c.patient, c.timestamp, c.clip_id) for c in source.clips() if c.trigger == "scheduled"]
     chosen, clip_counts = select_clips(keys, cc["max_clips_per_patient"])
     for clip in source.clips():
-        if clip.trigger != "scheduled" or clip.clip_id not in chosen:
+        if clip.trigger != "scheduled" or (clip.patient, clip.clip_id) not in chosen:
             continue
         chans = []
         for x, ch in zip(clip.data, clip.channels):

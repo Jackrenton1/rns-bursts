@@ -1,0 +1,444 @@
+"""Command-line entry point: ``rnsbursts calibrate | validate | run``.
+
+* ``calibrate`` - calibrates the per-band burst threshold k on pure 1/f synthetic clips and writes
+  a copy of the config with ``bursts.k`` set (``calibrated.yaml``), the per-condition false rates
+  at the chosen k (``calibration.csv``) and a run record.
+* ``validate`` - runs the acceptance harness (spec 5.9) at the config's frozen k and writes
+  ``validation_report.csv``, ``sensitivity_curve.csv``, ``false_rates.csv`` and ``validation.json``.
+  Exit code 1 if any row fails.
+* ``run`` - the analysis. A non-synthetic source is refused unless ``<out>/validation.json`` shows a
+  passed validation with the same config hash and k (``check_validation``).
+
+Sources come from ``ADAPTERS`` (name -> factory taking the ``--source-config`` options as keyword
+arguments). Only ``synthetic`` is registered; the RNI adapter is added once an export is seen.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from ._version import __version__
+from .bursts import calibration_table, channel_bursts, k_from_table, prepare_channel
+from .config import config_hash, load_config
+from .io.base import ClipSource
+from .io.synthetic import SyntheticSource
+from .runrecord import write_run_record
+
+log = logging.getLogger("rnsbursts")
+
+EXIT_OK, EXIT_FAILED, EXIT_ERROR = 0, 1, 2
+
+
+class CLIError(Exception):
+    """A user-facing error: printed as ``rnsbursts: error: <message>``, exit code 2."""
+
+
+# ------------------------------------------------------------------------------ sources
+
+def _synthetic(n_patients: int = 8, clips_per_patient: int = 60, seed: int = 0,
+               **options) -> SyntheticSource:
+    """Synthetic source; ``options`` go to ``SyntheticSource`` (night_rate_ratio, beta_rate_per_s,
+    lowpass_hz, highpass_hz, frac_long_episode, n_seizures, n_days, dur_s, n_channels, ...)."""
+    return SyntheticSource(n_patients, clips_per_patient, seed, **options)
+
+
+ADAPTERS: dict[str, Callable[..., ClipSource]] = {"synthetic": _synthetic}
+SYNTHETIC = "synthetic"
+
+
+def make_source(name: str, options: dict) -> ClipSource:
+    if name not in ADAPTERS:
+        raise CLIError(f"unknown source '{name}'; known sources: {', '.join(sorted(ADAPTERS))}")
+    try:
+        return ADAPTERS[name](**options)
+    except TypeError as e:
+        raise CLIError(f"source '{name}': bad option in --source-config: {e}") from e
+
+
+def _source_options(path: str | None) -> dict:
+    if path is None:
+        return {}
+    opts = yaml.safe_load(Path(path).read_text()) or {}
+    if not isinstance(opts, dict):
+        raise CLIError(f"--source-config {path}: top level must be a mapping of options")
+    return opts
+
+
+# ------------------------------------------------------------------------------ helpers
+
+def _clean(o):
+    """JSON-safe copy: DataFrames dropped by the caller; numpy scalars unwrapped; NaN/inf -> None."""
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, pd.DataFrame):
+        return _clean(o.to_dict(orient="records"))
+    if isinstance(o, (np.bool_, bool)):
+        return bool(o)
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating, float)):
+        return float(o) if math.isfinite(float(o)) else None
+    if o is None or isinstance(o, (int, str)):
+        return o
+    if o is pd.NA or o is pd.NaT:
+        return None
+    return str(o)
+
+
+def _dump_json(path: Path, obj) -> Path:
+    path.write_text(json.dumps(_clean(obj), indent=2))
+    return path
+
+
+def _load(path: str) -> dict:
+    try:
+        return load_config(path)
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        raise CLIError(f"config {path}: {e}") from e
+
+
+def _need_k(cfg: dict, path: str) -> dict:
+    k = cfg["bursts"].get("k")
+    if k is None:
+        raise CLIError(f"bursts.k is null in {path}: run `rnsbursts calibrate --config {path}` and use "
+                       f"the calibrated.yaml it writes")
+    return dict(k)
+
+
+# ------------------------------------------------------------------------------ calibrate
+
+def cmd_calibrate(args) -> int:
+    cfg = _load(args.config)
+    out = Path(args.out) if args.out else Path(args.config).resolve().parent
+    out.mkdir(parents=True, exist_ok=True)
+    log.info("calibrating k: %d clips per condition, seed %d", args.n_clips, args.seed)
+    table = calibration_table(cfg, seed=args.seed, n_clips_per_condition=args.n_clips)
+    k = k_from_table(table, cfg)  # == calibrate_k(cfg, seed, n_clips), keeping the table
+    at_k = table[table["k"] == table["band"].map(k)].reset_index(drop=True)
+    at_k.to_csv(out / "calibration.csv", index=False)
+
+    raw = yaml.safe_load(Path(args.config).read_text())
+    raw["bursts"]["k"] = {b: float(v) for b, v in k.items()}
+    header = (f"# Written by `rnsbursts calibrate` {__version__} from {Path(args.config).name} "
+              f"(n_clips={args.n_clips}, seed={args.seed}). bursts.k is frozen: do not edit.\n")
+    cal_path = out / "calibrated.yaml"
+    cal_path.write_text(header + yaml.safe_dump(raw, sort_keys=False))
+    cal_cfg = load_config(cal_path)
+    write_run_record(out, cal_cfg, "calibration", extra={
+        "k": k, "n_clips_per_condition": args.n_clips, "seed": args.seed,
+        "input_config_hash": config_hash(cfg), "worst_rate_per_s": {
+            b: float(g["rate_per_s"].max()) for b, g in at_k.groupby("band")}})
+    print(f"k = {k}\nwrote {cal_path} (config_hash {config_hash(cal_cfg)}) and {out / 'calibration.csv'}")
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------------------ validate
+
+def cmd_validate(args) -> int:
+    from .validate import run_acceptance
+
+    cfg = _load(args.config)
+    k = _need_k(cfg, args.config)
+    out = Path(args.out) if args.out else Path(args.config).resolve().parent
+    out.mkdir(parents=True, exist_ok=True)
+    log.info("acceptance at k=%s: %d clips per condition, %d recovery clips, seed %d",
+             k, args.n_clips, args.n_recovery_clips, args.seed)
+    rep = run_acceptance(cfg, k, seed=args.seed, n_clips_per_condition=args.n_clips,
+                         n_recovery_clips=args.n_recovery_clips)
+    rep.to_csv(out / "validation_report.csv", index=False)
+    rep.attrs["sensitivity_curve"].to_csv(out / "sensitivity_curve.csv", index=False)
+    rep.attrs["false_rates"].to_csv(out / "false_rates.csv", index=False)
+    passed = bool(rep["passed"].all())
+    a90 = rep.attrs["a90"]
+    _dump_json(out / "validation.json", {
+        "config_hash": config_hash(cfg), "k": k, "passed": passed,
+        "rows": rep.to_dict(orient="records"), "A90": a90,
+        "code_version": __version__, "timestamp": datetime.now(timezone.utc).isoformat(),
+        "settings": {"seed": args.seed, "n_clips_per_condition": args.n_clips,
+                     "n_recovery_clips": args.n_recovery_clips}})
+    write_run_record(out, cfg, "validation", extra={
+        "passed": passed, "A90": a90 if math.isfinite(a90) else None, "seed": args.seed,
+        "n_clips_per_condition": args.n_clips, "n_recovery_clips": args.n_recovery_clips})
+    with pd.option_context("display.width", 200, "display.max_colwidth", 60):
+        print(rep[["test", "value", "threshold", "comparison", "passed"]].to_string(index=False))
+    print(f"A90 (sensitivity floor) = {a90} x k_beta; {'PASSED' if passed else 'FAILED'}; "
+          f"wrote {out / 'validation.json'}")
+    return EXIT_OK if passed else EXIT_FAILED
+
+
+# ------------------------------------------------------------------------------ run
+
+def check_validation(out: Path, cfg: dict) -> dict:
+    """The validation gate for non-synthetic sources: ``<out>/validation.json`` must exist, say
+    ``passed: true`` and carry this config's hash and k. Returns the record; raises CLIError naming
+    what is missing or mismatched."""
+    path = Path(out) / "validation.json"
+    fix = (f"run `rnsbursts validate --config <this config> --out {out}` and get every row to pass "
+           f"before analysing patient data")
+    if not path.exists():
+        raise CLIError(f"refusing to run on a non-synthetic source: {path} not found; {fix}")
+    try:
+        rec = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise CLIError(f"refusing to run: cannot read {path} ({e}); {fix}") from e
+    problems = []
+    if rec.get("passed") is not True:
+        problems.append("the recorded validation did not pass")
+    want_hash = config_hash(cfg)
+    if rec.get("config_hash") != want_hash:
+        problems.append(f"config_hash differs (validated {rec.get('config_hash')}, current {want_hash})")
+    k_now, k_val = cfg["bursts"].get("k") or {}, rec.get("k") or {}
+    if k_now != k_val:
+        bands = sorted(b for b in set(k_now) | set(k_val) if k_now.get(b) != k_val.get(b))
+        problems.append("k differs for " + ", ".join(
+            f"{b} (validated {k_val.get(b)}, current {k_now.get(b)})" for b in bands))
+    if problems:
+        raise CLIError(f"refusing to run on a non-synthetic source: {path}: " + "; ".join(problems)
+                       + f"; {fix}")
+    if rec.get("code_version") != __version__:
+        log.warning("validation.json was written by code version %s; this is %s",
+                    rec.get("code_version"), __version__)
+    return rec
+
+
+def clip_table(source: ClipSource) -> pd.DataFrame:
+    rows = [dict(patient=c.patient, clip_id=c.clip_id, timestamp=c.timestamp, trigger=c.trigger)
+            for c in source.clips()]
+    return pd.DataFrame(rows, columns=["patient", "clip_id", "timestamp", "trigger"])
+
+
+def forest_estimates(result: dict) -> pd.DataFrame:
+    """Headline estimates plus the night rows of the secondary models (duration, aperiodic) taken
+    from ``all_estimates``, with an ``engine`` column, for ``fig_night_forest``."""
+    est = result["estimates"]
+    ne, alle = result.get("night_effects"), result.get("all_estimates")
+    parts = [est]
+    if ne is not None and len(ne) and alle is not None and len(alle) and "fitted_model" in ne:
+        sec = set(ne.loc[ne["model"] != "primary", "fitted_model"]) - set(est.get("model", []))
+        t = alle["term"].astype(str)
+        parts.append(alle[alle["model"].isin(sec) & ((t == "night") | t.str.startswith("night@"))])
+    parts = [p for p in parts if len(p)]
+    out = pd.concat(parts, ignore_index=True) if parts else est.copy()
+    return out.assign(engine=result.get("engine", "unknown"))
+
+
+def _exclusion(source, clips, cfg, before_h, after_h):
+    from .qc.periictal import exclusion_audit, periictal_keep, seizure_times, tag_epochs
+    from .timeofday import time_design
+
+    tz, dh = cfg["timezone"], tuple(cfg["day_hours"])
+    seizures, sz_source = seizure_times(source, clips)
+    keep = periictal_keep(clips, seizures, before_h, after_h)
+    epochs = tag_epochs(clips, source.programming(), window_months=cfg["epochs"]["window_months"], tz=tz)
+    audit = exclusion_audit(clips, keep, min_kept=cfg["audit"]["min_kept_scheduled"],
+                            max_fold=cfg["audit"]["max_ratio_fold"], tz=tz, day_hours=dh)
+    audit["seizure_source"] = sz_source
+    kept = epochs[keep.reindex(epochs.index).to_numpy()]
+    td = cfg["time_design"]
+    design = time_design(kept, tz=tz, day_hours=dh, min_distinct_hours=td["min_distinct_hours"],
+                         min_clips_per_period=td["min_clips_per_period"])
+    return dict(seizures=seizures, seizure_source=sz_source, keep=keep, epochs=epochs, audit=audit,
+                design=design)
+
+
+def _models(features, clips, ex, cfg, out_dir: Path, before_h, after_h) -> dict:
+    from .stats.run_models import prepare_model_data, run_models
+
+    md = prepare_model_data(features, clips, ex["keep"], ex["epochs"], ex["design"], tz=cfg["timezone"])
+    res = run_models(md, out_dir, cfg)
+    ne = res["night_effects"]
+    summary = {k: v for k, v in res.items() if not isinstance(v, pd.DataFrame)}
+    if isinstance(summary.get("slot"), dict):
+        summary["slot"] = {k: v for k, v in summary["slot"].items() if not isinstance(v, pd.DataFrame)}
+    summary.update({
+        "periictal": {"before_h": before_h, "after_h": after_h},
+        "seizure_source": ex["seizure_source"],
+        "time_design": ex["design"],
+        "n_model_rows": len(md),
+        "night_primary": ne[ne["model"] == "primary"].to_dict(orient="records") if len(ne) else [],
+        "paths": {"estimates": str(out_dir / "stats_estimates.csv"),
+                  "night_effects": str(out_dir / "stats_night_effects.csv"),
+                  "diagnostics": str(out_dir / "stats_diagnostics.json"),
+                  "run_record": str(out_dir / "run_record_stats.json")},
+    })
+    return {"result": res, "summary": summary}
+
+
+def _example_clip(source, features, cfg, k, fig_dir, fmt, patients):
+    from .figures import fig_example_clip
+
+    b = features[(features["band"] == "beta") & (features["trigger"] == "scheduled")]
+    if not len(b):
+        return None
+    top = b.sort_values(["burst_count", "patient", "clip_id", "channel"],
+                        ascending=[False, True, True, True]).iloc[0]
+    for clip in source.clips():
+        if clip.patient == top["patient"] and clip.clip_id == top["clip_id"]:
+            i = [ch.label for ch in clip.channels].index(top["channel"])
+            ch = clip.channels[i]
+            prep = prepare_channel(clip.data[i], clip.fs, ch.filters, cfg)
+            bursts = [x for band, (bb, _) in channel_bursts(prep, cfg, k, ch.label).items() for x in bb] \
+                if prep.reason is None else []
+            return fig_example_clip(clip, bursts, fig_dir, fmt, channel=i, patients=patients,
+                                    name="most_beta_bursts")
+    return None
+
+
+def cmd_run(args) -> int:
+    from .coupling import coupling_table
+    from .descriptive import pretrigger_summary
+    from .features import build_feature_table
+    from . import figures as F
+
+    cfg = _load(args.config)
+    k = _need_k(cfg, args.config)
+    out = Path(args.out)
+    options = _source_options(args.source_config)
+    if args.source not in ADAPTERS:
+        raise CLIError(f"unknown source '{args.source}'; known sources: {', '.join(sorted(ADAPTERS))}")
+    validation = None
+    if args.source != SYNTHETIC:
+        validation = check_validation(out, cfg)
+    source = make_source(args.source, options)
+    out.mkdir(parents=True, exist_ok=True)
+    tz, dh, fmt = cfg["timezone"], tuple(cfg["day_hours"]), args.fig_format
+    pi = cfg["periictal"]
+
+    log.info("features")
+    features = build_feature_table(source, cfg, k, out)
+
+    log.info("clip table, seizures, peri-ictal exclusion, epochs, audit")
+    clips = clip_table(source)
+    ex = _exclusion(source, clips, cfg, pi["before_h"], pi["after_h"])
+    ex["audit"].to_csv(out / "audit.csv")
+    write_run_record(out, cfg, "exclusion", extra={
+        "seizure_source": ex["seizure_source"], "n_seizures": len(ex["seizures"]),
+        "periictal": {"before_h": pi["before_h"], "after_h": pi["after_h"]},
+        "n_clips": len(clips), "n_kept": int(ex["keep"].sum()), "n_in_epoch_window": len(ex["epochs"]),
+        "time_design": ex["design"]})
+
+    log.info("models")
+    main = _models(features, clips, ex, cfg, out, pi["before_h"], pi["after_h"])
+    _dump_json(out / "models.json", main["summary"])
+
+    outputs = ["features.parquet", "features.csv", "exclusions.csv", "audit.csv", "models.json"]
+    if args.sensitivity:
+        log.info("sensitivity rerun: peri-ictal %s h before / %s h after",
+                 pi["sensitivity_before_h"], pi["sensitivity_after_h"])
+        ex_s = _exclusion(source, clips, cfg, pi["sensitivity_before_h"], pi["sensitivity_after_h"])
+        ex_s["audit"].to_csv(out / "audit_sensitivity.csv")
+        sens = _models(features, clips, ex_s, cfg, out / "sensitivity",
+                       pi["sensitivity_before_h"], pi["sensitivity_after_h"])
+        _dump_json(out / "models_sensitivity.json", sens["summary"])
+        outputs += ["audit_sensitivity.csv", "models_sensitivity.json"]
+
+    coupling = None
+    if args.no_coupling:
+        log.info("coupling skipped (--no-coupling)")
+    else:
+        log.info("coupling")
+        coupling = coupling_table(source, cfg, out)
+        outputs.append("coupling.csv")
+
+    log.info("pre-trigger summary")
+    pre = pretrigger_summary(source, cfg, k)
+    pre.to_csv(out / "pretrigger.csv", index=False)
+    write_run_record(out, cfg, "pretrigger", extra={"pretrigger_s": cfg["descriptive"]["pretrigger_s"],
+                                                    "n_rows": len(pre)})
+    outputs.append("pretrigger.csv")
+
+    log.info("figures")
+    fig_dir = out / "figures"
+    patients = sorted(clips["patient"].unique())
+    figs = [F.fig_rate_by_hour(features, tz, fig_dir, fmt, day_hours=dh),
+            F.fig_night_forest(forest_estimates(main["result"]),
+                               main["result"]["diagnostics"].get("headline") or {}, fig_dir, fmt),
+            F.fig_ap_exponent(features, fig_dir, fmt, patients=patients)]
+    ex_fig = _example_clip(source, features, cfg, k, fig_dir, fmt, patients)
+    if ex_fig is not None:
+        figs.append(ex_fig)
+    if coupling is not None:
+        figs.append(F.fig_comodulograms(coupling, fig_dir, fmt, alpha=cfg["coupling"]["alpha"],
+                                        patients=patients))
+    write_run_record(out, cfg, "figures", extra={"files": [str(p.relative_to(out)) for p in figs]})
+
+    write_run_record(out, cfg, "run", extra={
+        "source": args.source, "source_options": options, "sensitivity": bool(args.sensitivity),
+        "coupling": not args.no_coupling, "validation": validation, "outputs": outputs,
+        "figures": [str(p.relative_to(out)) for p in figs]})
+    m = main["summary"]
+    for r in m["night_primary"]:
+        log.info("night %s: ratio %s (95%% CI %s-%s), engine %s", r.get("term"), r.get("ratio"),
+                 r.get("ratio_ci_low"), r.get("ratio_ci_high"), m["engine"])
+    print(f"done: outputs in {out}")
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------------------ argparse
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="rnsbursts", description=(
+        "Beta-burst pipeline for NeuroPace RNS recordings: calibrate k, validate the detector, run "
+        "the analysis. Patient data must stay on RNI systems."))
+    p.add_argument("--version", action="version", version=f"rnsbursts {__version__}")
+    p.add_argument("-q", "--quiet", action="store_true", help="warnings and errors only")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    c = sub.add_parser("calibrate", help="calibrate the per-band burst threshold k on pure 1/f clips")
+    c.add_argument("--config", required=True, help="config YAML (bursts.k may be null)")
+    c.add_argument("--out", help="output directory (default: the config's directory)")
+    c.add_argument("--n-clips", type=int, default=20, help="clips per condition (default 20)")
+    c.add_argument("--seed", type=int, default=0, help="calibration seed (default 0)")
+    c.set_defaults(func=cmd_calibrate)
+
+    v = sub.add_parser("validate", help="acceptance harness at the config's frozen k (exit 1 on failure)")
+    v.add_argument("--config", required=True, help="calibrated config YAML (bursts.k set)")
+    v.add_argument("--out", help="output directory; use the same one as `run` "
+                                 "(default: the config's directory)")
+    v.add_argument("--n-clips", type=int, default=20, help="false-rate clips per condition (default 20)")
+    v.add_argument("--seed", type=int, default=1, help="acceptance seed (default 1)")
+    v.add_argument("--n-recovery-clips", type=int, default=40,
+                   help="recovery clips per exponent and amplitude (default 40)")
+    v.set_defaults(func=cmd_validate)
+
+    r = sub.add_parser("run", help="features, exclusion, models, coupling, summaries and figures")
+    r.add_argument("--config", required=True, help="calibrated config YAML (bursts.k set)")
+    r.add_argument("--source", required=True, help=f"clip source: one of {sorted(ADAPTERS)}")
+    r.add_argument("--source-config", help="YAML mapping of source options (synthetic: n_patients, "
+                                           "clips_per_patient, seed, night_rate_ratio, ...)")
+    r.add_argument("--out", required=True, help="output directory (holds validation.json for "
+                                                "non-synthetic sources)")
+    r.add_argument("--sensitivity", action="store_true",
+                   help="also rerun the models with the periictal.sensitivity_* window")
+    r.add_argument("--no-coupling", action="store_true", help="skip the coupling module")
+    r.add_argument("--fig-format", default="png", choices=["png", "svg", "pdf"],
+                   help="figure format (default png)")
+    r.set_defaults(func=cmd_run)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.WARNING if args.quiet else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        return args.func(args)
+    except CLIError as e:
+        print(f"rnsbursts: error: {e}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

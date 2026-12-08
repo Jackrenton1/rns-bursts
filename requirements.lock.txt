@@ -1,0 +1,50 @@
+# Runtime Python dependencies of rnsbursts 0.1.0 and their transitive requirements, pinned to the
+# versions the test suite passed with (Python 3.13.18, linux x86_64). Generated from the installed
+# package metadata (pip freeze restricted to the runtime closure; pytest and tooling excluded).
+# NOTE: these pins are for Python 3.13 (the build sandbox); environment.yml targets Python 3.11 and
+# its conda lock resolves its own versions. Use this file only with a matching Python.
+# The conda lock (environment.lock.yml) is the deployment artefact; this file is the pip fallback:
+#   pip download -r requirements.lock.txt -d wheels/   (online)  then
+#   pip install --no-index --find-links wheels/ -r requirements.lock.txt   (offline)
+certifi==2026.10.18
+charset-normalizer==3.5.1
+cloudpickle==3.1.2
+contourpy==1.4.0
+cycler==0.12.1
+decorator==5.3.2
+fonttools==4.67.0
+formulaic==1.2.2
+h5py==3.16.0
+idna==3.20
+interface_meta==2.0.1
+Jinja2==3.1.6
+joblib==1.6.0
+kiwisolver==1.5.1
+lazy-loader==0.6
+MarkupSafe==3.0.3
+matplotlib==3.11.2
+mne==1.13.2
+narwhals==2.27.1
+numpy==2.5.3
+packaging==26.3
+pactools==0.3.1
+pandas==3.0.5
+patsy==1.0.3
+pillow==13.0.0.post1
+platformdirs==4.13.5
+pooch==1.9.0
+pyarrow==26.0.1
+pyparsing==3.3.3
+python-dateutil==2.9.0.post0
+PyYAML==6.0.3
+requests==2.34.2
+scikit-learn==1.9.1
+scipy==1.18.1
+six==1.17.0
+specparam==2.0.0rc7
+statsmodels==0.15.0
+threadpoolctl==3.7.0
+tqdm==4.70.1
+typing_extensions==4.16.0
+urllib3==2.8.0
+wrapt==2.6.0.dev1

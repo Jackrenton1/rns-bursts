@@ -121,7 +121,16 @@ def _night_rows(estimates: pd.DataFrame, headline: dict) -> pd.DataFrame:
     sec = (t == "night") if per_loc else t.str.startswith("night@")
     d = e[keep | sec]
     ok = d[["rate_ratio", "rr_ci_low", "rr_ci_high"]].apply(pd.to_numeric, errors="coerce").notna().all(axis=1)
-    return d[ok & (d[["rate_ratio", "rr_ci_low", "rr_ci_high"]] > 0).all(axis=1)]
+    out = d[ok & (d[["rate_ratio", "rr_ci_low", "rr_ci_high"]] > 0).all(axis=1)]
+    # rows without a usable ratio + CI (e.g. a non-positive-definite Hessian) are not drawn; the
+    # figure names them, and model labels are decided on all candidate rows, so a secondary row
+    # cannot pose as the headline when the headline row is the one dropped
+    rr = pd.to_numeric(d["rate_ratio"], errors="coerce")
+    ratio_rows = d[rr.notna() & (rr > 0)]  # identity-link rows (e.g. aperiodic LMM) have no ratio
+    out.attrs["dropped"] = sorted({str(m) for m in ratio_rows.loc[
+        ~ratio_rows.index.isin(out.index), "model"]}) if "model" in d else []
+    out.attrs["multi"] = bool("model" in d and ratio_rows["model"].nunique() > 1)
+    return out
 
 
 def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt: str = "png") -> Path:
@@ -134,7 +143,7 @@ def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt
         if len(d) == 0:
             _note(ax, "No night estimates available")
         else:
-            multi = "model" in d and d["model"].nunique() > 1
+            multi = d.attrs.get("multi", False)
             labels = []
             for r in d.itertuples():
                 term = str(r.term)
@@ -159,7 +168,10 @@ def fig_night_forest(estimates: pd.DataFrame, headline: dict, out_dir: Path, fmt
             ax.set_ylim(-0.7, len(d) - 0.3)
             ax.set_xlabel("Ratio, night vs day (log scale; 95% CI)")
         ax.set_title(f"Night effect (engine: {engine}; headline: {choice})", loc="left")
-        fig.tight_layout()
+        if d.attrs.get("dropped"):
+            fig.text(0.01, 0.01, "Not drawn (ratio has no CI): " + ", ".join(d.attrs["dropped"]),
+                     ha="left", va="bottom", fontsize=9)
+        fig.tight_layout(rect=(0, 0.06 if d.attrs.get("dropped") else 0, 1, 1))
         return _save(fig, out_dir, "night_forest", fmt)
 
 

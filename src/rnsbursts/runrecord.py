@@ -9,7 +9,7 @@ from pathlib import Path
 from ._version import __version__
 from .config import config_hash
 
-_PACKAGES = ["numpy", "scipy", "pandas", "mne", "specparam", "pactools",
+_PACKAGES = ["numpy", "scipy", "pandas", "matplotlib", "mne", "specparam", "pactools",
              "pyarrow", "pyyaml", "statsmodels"]
 
 

@@ -221,11 +221,11 @@ def test_clip_selection_count_evenness_determinism():
     chosen, counts = select_clips(keys, 20)
     assert counts == {"A": {"n_clips_available": 95, "n_clips_used": 20},
                       "B": {"n_clips_available": 7, "n_clips_used": 7}}
-    a = sorted(int(c[1:]) for c in chosen if c[0] == "A")
+    a = sorted(int(cid[1:]) for patient, cid in chosen if patient == "A")
     assert len(a) == 20 and a[0] == 0 and a[-1] == 94
     gaps = np.diff(a)
     assert gaps.max() - gaps.min() <= 1  # evenly spread
-    assert sum(c[0] == "B" for c in chosen) == 7
+    assert sum(patient == "B" for patient, _ in chosen) == 7
     assert select_clips(list(reversed(keys)), 20)[0] == chosen
 
 
@@ -239,3 +239,39 @@ def test_table_respects_max_clips_and_records_counts(cfg, tmp_path):
     assert df["clip_id"].nunique() == 2
     rec = json.loads((tmp_path / "run_record_coupling.json").read_text())
     assert rec["clips_per_patient"]["SYN000"] == {"n_clips_available": 5, "n_clips_used": 2}
+
+
+class _ListSource:
+    def __init__(self, clips):
+        self._clips = clips
+
+    def clips(self):
+        yield from self._clips
+
+    def events(self):
+        return None
+
+    def seizure_labels(self):
+        return None
+
+    def programming(self):
+        return None
+
+
+def test_selection_keyed_on_patient_and_clip_id(cfg, tmp_path):
+    """Clip ids repeat across patients (per-patient numbering): selection must not leak.
+
+    A's earliest clip is "c0", B's earliest is "c2"; with 1 clip per patient the buggy clip-id-only
+    filter would let both "c0" and "c2" through for each patient (4 clips instead of 2)."""
+    t0 = pd.Timestamp("2026-05-04 12:00", tz="America/New_York")
+    clips = []
+    for patient, order in (("A", ["c0", "c1", "c2"]), ("B", ["c2", "c1", "c0"])):
+        for i, cid in enumerate(order):
+            clip, _ = make_clip(np.random.default_rng(i), exponent=1.5, lowpass_hz=30, dur_s=40,
+                                n_channels=1, patient=patient, clip_id=cid,
+                                timestamp=t0 + pd.Timedelta(hours=i))
+            clips.append(clip)
+    c = _cfg(cfg)
+    c["coupling"]["max_clips_per_patient"] = 1
+    df = coupling_table(_ListSource(clips), c, tmp_path)
+    assert sorted(zip(df["patient"], df["clip_id"])) == [("A", "c0"), ("B", "c2")]

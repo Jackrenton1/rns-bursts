@@ -1,0 +1,8 @@
+# R side of rnsbursts 0.1.0 (stats/models.R, called via Rscript). Versions the test suite passed with.
+# In the conda environment these come from conda-forge (r-base, r-glmmtmb, r-dharma, r-jsonlite);
+# TMB is glmmTMB's compiled backend and must match the version glmmTMB was built against.
+R 4.3.3
+glmmTMB 1.1.8
+TMB 1.9.10
+DHARMa 0.5.1
+jsonlite 1.8.8

@@ -237,3 +237,18 @@ def test_rendered_text_at_least_nine_pt(tmp_path, rng):
     finally:
         F._save = orig
     assert len(seen) == 5 and min(seen) >= 9
+
+
+def test_night_forest_labels_models_when_headline_row_lacks_ci(tmp_path):
+    """A headline row without a CI (e.g. a non-positive-definite Hessian) is not drawn; the rows
+    that remain keep their model labels (a secondary row must not pose as the headline) and the
+    omission is stated."""
+    e = pd.DataFrame([
+        dict(model="primary_nb", term="night", rate_ratio=1.34, rr_ci_low=np.nan, rr_ci_high=np.nan),
+        dict(model="duration_gamma", term="night", rate_ratio=1.0, rr_ci_low=0.99, rr_ci_high=1.02),
+        dict(model="aperiodic_gaussian", term="night", rate_ratio=np.nan, rr_ci_low=np.nan,
+             rr_ci_high=np.nan)])
+    txt = _svg_text(F.fig_night_forest(e.assign(engine="glmmTMB"), {"choice": "pooled"}, tmp_path, "svg"))
+    assert "[duration_gamma]" in txt
+    assert "no CI" in txt and "primary_nb" in txt
+    assert "aperiodic_gaussian" not in txt  # not a ratio: never on this axis, not "dropped"
