@@ -11,7 +11,9 @@ dependencies:
   - pactools
   - pyarrow
   - pyyaml
+  - statsmodels
   - pytest
   - r-base
   - r-glmmtmb
   - r-dharma
+  - r-jsonlite

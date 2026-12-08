@@ -23,7 +23,8 @@ def _package_versions() -> dict:
     return out
 
 
-def write_run_record(out_dir: Path, cfg: dict, stage: str) -> Path:
+def write_run_record(out_dir: Path, cfg: dict, stage: str, extra: dict | None = None) -> Path:
+    """Write ``run_record_<stage>.json``; ``extra`` keys (e.g. the stats engine) are added to it."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rec = {
@@ -32,6 +33,7 @@ def write_run_record(out_dir: Path, cfg: dict, stage: str) -> Path:
         "packages": _package_versions(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "stage": stage,
+        **(extra or {}),
     }
     path = out_dir / f"run_record_{stage}.json"
     path.write_text(json.dumps(rec, indent=2))

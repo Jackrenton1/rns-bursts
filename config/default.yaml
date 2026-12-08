@@ -61,4 +61,8 @@ audit:
 epochs:
   window_months: 6
 stats:
-  min_patients_mixed: 6
+  min_patients_mixed: 6     # fewer day/night (or slot) patients -> permutation test (slot model skipped)
+  n_perm: 10000             # sign-flip permutations (exact enumeration when 2^n_patients <= n_perm)
+  seed: 0                   # permutation and DHARMa simulation seed
+  dharma_n_sim: 250         # DHARMa simulated residuals per count model
+  r_timeout_s: 1800         # Rscript wall-clock limit

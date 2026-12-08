@@ -6,10 +6,13 @@ build-backend = "setuptools.build_meta"
 name = "rnsbursts"
 dynamic = ["version"]
 requires-python = ">=3.11"
-dependencies = ["numpy", "scipy", "pandas", "mne", "specparam", "pactools", "pyarrow", "pyyaml"]
+dependencies = ["numpy", "scipy", "pandas", "mne", "specparam", "pactools", "pyarrow", "pyyaml", "statsmodels"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+rnsbursts = ["stats/*.R"]
 
 [tool.setuptools.dynamic]
 version = {attr = "rnsbursts._version.__version__"}
